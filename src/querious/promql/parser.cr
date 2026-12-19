@@ -121,7 +121,11 @@ module Querious
         skip_ws
         if peek == '-'
           @pos += 1
-          return BinaryExpr.new("*", NumberLit.new(-1.0), parse_unary)
+          operand = parse_unary
+          if operand.is_a?(NumberLit)
+            return NumberLit.new(-operand.value)
+          end
+          return UnaryExpr.new("-", operand)
         elsif peek == '+'
           @pos += 1
           return parse_unary
@@ -156,6 +160,10 @@ module Querious
 
         if ch.ascii_number? || (ch == '.' && @pos + 1 < @src.size && @src[@pos + 1].ascii_number?)
           return parse_number
+        end
+
+        if ch == '"' || ch == '\'' || ch == '`'
+          return StringLit.new(read_quoted_string)
         end
 
         if ch == '{'
@@ -514,20 +522,25 @@ module Querious
       private def read_quoted_string : String
         q = peek
         unless q == '"' || q == '\'' || q == '`'
-          raise ParseError.new("Expected quoted string in PromQL matcher at pos #{@pos}")
+          raise ParseError.new("Expected quoted string in PromQL at pos #{@pos}")
         end
         @pos += 1
-        String.build do |io|
+        closed = false
+        res = String.build do |io|
           while @pos < @src.size
             c = @src[@pos]
             @pos += 1
-            break if c == q
+            if c == q
+              closed = true
+              break
+            end
             if c == '\\' && q != '`' && @pos < @src.size
               esc = @src[@pos]
               @pos += 1
               case esc
               when 'n'  then io << '\n'
               when 't'  then io << '\t'
+              when 'r'  then io << '\r'
               when '\\' then io << '\\'
               when '"'  then io << '"'
               when '\'' then io << '\''
@@ -538,6 +551,8 @@ module Querious
             end
           end
         end
+        raise ParseError.new("Unterminated string literal in PromQL") unless closed
+        res
       end
 
       private def match_any_op(ops : Array(String)) : String?

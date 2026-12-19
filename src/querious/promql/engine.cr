@@ -11,63 +11,126 @@ module Querious
     module Evaluator
       extend self
 
-      # Pre-sorted, prefix-indexed time series cached once per selector scan
+      # Pre-sorted, lazily prefix-indexed time series cached once per selector scan
       # for O(S + T) sliding-window evaluation across all range steps.
       class CachedSeries
         getter labels : Hash(String, String)
         getter timestamps : Array(Int64)
         getter values : Array(Float64)
-        getter prefix_inc : Array(Float64)
-        getter prefix_sum : Array(Float64)
         getter? has_non_finite : Bool
+        getter? has_reset : Bool
+        @prefix_inc : Array(Float64)? = nil
+        @prefix_sum : Array(Float64)? = nil
+        @labels_without_name : Hash(String, String)? = nil
 
         def initialize(@labels : Hash(String, String), pts : Array({Int64, Float64}))
-          pts.sort_by!(&.[0])
           n = pts.size
+          sorted = true
+          i = 1
+          while i < n
+            if pts.unsafe_fetch(i)[0] < pts.unsafe_fetch(i - 1)[0]
+              sorted = false
+              break
+            end
+            i += 1
+          end
+          pts.sort_by!(&.[0]) unless sorted
+
           @timestamps = Array(Int64).new(n)
           @values = Array(Float64).new(n)
-          @prefix_inc = Array(Float64).new(n)
-          @prefix_sum = Array(Float64).new(n)
           non_finite = false
-
-          inc_acc = 0.0
-          sum_acc = 0.0
-          pts.each_with_index do |(ts, val), i|
+          reset = false
+          prev_val = 0.0
+          pts.each_with_index do |(ts, val), idx|
             @timestamps << ts
             @values << val
-            non_finite = true unless val.finite?
-            if i > 0
-              prev = @values[i - 1]
-              inc_acc += (val < prev ? val : (val - prev))
+            if !val.finite?
+              non_finite = true
+            elsif idx > 0 && val < prev_val
+              reset = true
             end
-            sum_acc += val
-            @prefix_inc << inc_acc
-            @prefix_sum << sum_acc
+            prev_val = val
           end
           @has_non_finite = non_finite
+          @has_reset = reset
         end
 
-        # Counter increase over `[left, right)` in O(1) via precomputed prefix sums
-        # (with direct scan fallback for tiny windows or non-finite values).
+        def initialize(
+          @labels : Hash(String, String),
+          @timestamps : Array(Int64),
+          @values : Array(Float64),
+          is_sorted : Bool = false,
+          @has_non_finite : Bool = false,
+          @has_reset : Bool = false,
+        )
+          n = @timestamps.size
+          if !is_sorted && n > 1
+            order = Array(Int32).new(n) { |idx| idx }
+            ts_arr = @timestamps
+            order.sort! { |a, b| ts_arr.unsafe_fetch(a) <=> ts_arr.unsafe_fetch(b) }
+            new_ts = Array(Int64).new(n)
+            new_vals = Array(Float64).new(n)
+            non_finite = false
+            reset = false
+            prev_val = 0.0
+            order.each_with_index do |orig_idx, idx|
+              new_ts << @timestamps.unsafe_fetch(orig_idx)
+              v = @values.unsafe_fetch(orig_idx)
+              new_vals << v
+              if !v.finite?
+                non_finite = true
+              elsif idx > 0 && v < prev_val
+                reset = true
+              end
+              prev_val = v
+            end
+            @timestamps = new_ts
+            @values = new_vals
+            @has_non_finite = non_finite
+            @has_reset = reset
+          end
+        end
+
+        def labels_without_name : Hash(String, String)
+          if cached = @labels_without_name
+            return cached
+          end
+          res = if @labels.has_key?("__name__")
+                  d = @labels.dup
+                  d.delete("__name__")
+                  d
+                else
+                  @labels
+                end
+          @labels_without_name = res
+          res
+        end
+
+        # Counter increase over `[left, right)` in O(1) (zero-allocation direct
+        # difference when monotonic without counter resets, or lazy prefix sums).
         def range_increase(left : Int32, right : Int32) : Float64?
           n = right - left
           return nil if n < 2
+          if !@has_reset && !@has_non_finite
+            return @values.unsafe_fetch(right - 1) - @values.unsafe_fetch(left)
+          end
           if @has_non_finite || n <= 8
             total = 0.0
-            prev = @values[left]
+            prev = @values.unsafe_fetch(left)
             i = left + 1
             while i < right
-              curr = @values[i]
+              curr = @values.unsafe_fetch(i)
               total += (curr < prev ? curr : (curr - prev))
               prev = curr
               i += 1
             end
             return total
           end
-          @prefix_inc[right - 1] - @prefix_inc[left]
+          pinc = @prefix_inc ||= build_prefix_inc
+          pinc.unsafe_fetch(right - 1) - pinc.unsafe_fetch(left)
         end
 
-        # Sum over `[left, right)` in O(1) via precomputed prefix sums
+        # Sum over `[left, right)` in O(1) via lazily computed prefix sums
         # (with direct scan fallback for tiny windows or non-finite values).
         def range_sum(left : Int32, right : Int32) : Float64
           n = right - left
@@ -76,12 +139,43 @@ module Querious
             acc = 0.0
             i = left
             while i < right
-              acc += @values[i]
+              acc += @values.unsafe_fetch(i)
               i += 1
             end
             return acc
           end
-          left == 0 ? @prefix_sum[right - 1] : (@prefix_sum[right - 1] - @prefix_sum[left - 1])
+          psum = @prefix_sum ||= build_prefix_sum
+          left == 0 ? psum.unsafe_fetch(right - 1) : (psum.unsafe_fetch(right - 1) - psum.unsafe_fetch(left - 1))
+        end
+
+        private def build_prefix_inc : Array(Float64)
+          n = @values.size
+          arr = Array(Float64).new(n)
+          return arr if n == 0
+          acc = 0.0
+          arr << 0.0
+          i = 1
+          while i < n
+            prev = @values.unsafe_fetch(i - 1)
+            val = @values.unsafe_fetch(i)
+            acc += (val < prev ? val : (val - prev))
+            arr << acc
+            i += 1
+          end
+          arr
+        end
+
+        private def build_prefix_sum : Array(Float64)
+          n = @values.size
+          arr = Array(Float64).new(n)
+          acc = 0.0
+          i = 0
+          while i < n
+            acc += @values.unsafe_fetch(i)
+            arr << acc
+            i += 1
+          end
+          arr
         end
       end
 
@@ -246,6 +340,8 @@ module Querious
             collect_selectors(p, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, lookback_ns, collected)
           end
           collect_selectors(expr.expr, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, lookback_ns, collected)
+        when UnaryExpr
+          collect_selectors(expr.expr, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, lookback_ns, collected)
         when BinaryExpr
           collect_selectors(expr.lhs, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, lookback_ns, collected)
           collect_selectors(expr.rhs, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, lookback_ns, collected)
@@ -285,6 +381,24 @@ module Querious
           eval_call(expr, eval_ns, eval_sec, cancel, ctx)
         when AggregateExpr
           eval_aggregate(expr, eval_ns, eval_sec, cancel, ctx)
+        when UnaryExpr
+          inner = eval_expr(expr.expr, eval_ns, eval_sec, cancel, ctx)
+          if expr.op == "-"
+            out = Array(InstantSample).new(inner.size)
+            inner.each do |s|
+              lbls = s.labels
+              if lbls.has_key?("__name__")
+                lbls = lbls.dup
+                lbls.delete("__name__")
+              end
+              out << InstantSample.new(lbls, eval_sec, -s.value)
+            end
+            out
+          elsif expr.op == "+"
+            inner
+          else
+            raise ParseError.new("Unsupported unary op: #{expr.op}")
+          end
         when BinaryExpr
           eval_binary(expr, eval_ns, eval_sec, cancel, ctx)
         else
@@ -321,6 +435,7 @@ module Querious
       end
 
       def label_set_key(labels : Hash(String, String)) : String
+        return "" if labels.empty?
         String.build do |io|
           labels.keys.sort.each do |k|
             io << k << '=' << labels[k] << '\0'
@@ -416,7 +531,7 @@ module Querious
         end
       end
 
-      private def apply_time_modifiers(
+      def apply_time_modifiers(
         eval_ns : Int64,
         offset_ns : Int64,
         at_mod : AtModifier,
@@ -502,9 +617,7 @@ module Querious
               use_cursor_deque: true, cursor: cursor
             )
             if v = computed
-              res_lbls = series.labels.dup
-              res_lbls.delete("__name__")
-              out << InstantSample.new(res_lbls, eval_sec, v)
+              out << InstantSample.new(series.labels_without_name, eval_sec, v)
             end
           end
           out
@@ -519,9 +632,7 @@ module Querious
               use_cursor_deque: false, cursor: nil
             )
             if v = computed
-              res_lbls = series.labels.dup
-              res_lbls.delete("__name__")
-              out << InstantSample.new(res_lbls, eval_sec, v)
+              out << InstantSample.new(series.labels_without_name, eval_sec, v)
             end
           end
           out
@@ -530,7 +641,7 @@ module Querious
         end
       end
 
-      private def compute_range_value(
+      def compute_range_value(
         func : String,
         series : CachedSeries,
         left : Int32,
@@ -988,6 +1099,66 @@ module Querious
               cmp == 0 ? (label_set_key(a.labels) <=> label_set_key(b.labels)) : cmp
             end
           end
+        when "label_replace"
+          unless expr.args.size == 5
+            raise ParseError.new("label_replace expects 5 arguments (vector, dst_label, replacement, src_label, regex)")
+          end
+          vec = eval_expr(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+          dst_label = extract_string_arg(expr.args[1], "label_replace dst_label")
+          replacement = extract_string_arg(expr.args[2], "label_replace replacement")
+          src_label = extract_string_arg(expr.args[3], "label_replace src_label")
+          regex_str = extract_string_arg(expr.args[4], "label_replace regex")
+          re = begin
+            Regex.new("\\A(?:#{regex_str})\\z")
+          rescue ex
+            raise ParseError.new("Invalid regex in label_replace: #{ex.message}")
+          end
+          out = Array(InstantSample).new(vec.size)
+          vec.each do |s|
+            src_val = s.labels[src_label]? || ""
+            if m = re.match(src_val)
+              replaced = expand_regex_replacement(replacement, m)
+              lbls = s.labels.dup
+              if replaced.empty?
+                lbls.delete(dst_label)
+              else
+                lbls[dst_label] = replaced
+              end
+              out << InstantSample.new(lbls, eval_sec, s.value)
+            else
+              out << InstantSample.new(s.labels.dup, eval_sec, s.value)
+            end
+          end
+          out
+        when "label_join"
+          unless expr.args.size >= 4
+            raise ParseError.new("label_join expects at least 4 arguments (vector, dst_label, separator, src_label...)")
+          end
+          vec = eval_expr(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+          dst_label = extract_string_arg(expr.args[1], "label_join dst_label")
+          separator = extract_string_arg(expr.args[2], "label_join separator")
+          src_labels = Array(String).new(expr.args.size - 3) do |i|
+            extract_string_arg(expr.args[i + 3], "label_join src_label")
+          end
+          out = Array(InstantSample).new(vec.size)
+          vec.each do |s|
+            joined = String.build do |io|
+              src_labels.each_with_index do |sl, idx|
+                io << separator if idx > 0
+                if v = s.labels[sl]?
+                  io << v
+                end
+              end
+            end
+            lbls = s.labels.dup
+            if joined.empty?
+              lbls.delete(dst_label)
+            else
+              lbls[dst_label] = joined
+            end
+            out << InstantSample.new(lbls, eval_sec, s.value)
+          end
+          out
         when "histogram_quantile"
           unless expr.args.size == 2
             raise ParseError.new("histogram_quantile expects 2 arguments (phi, vector)")
@@ -1094,6 +1265,44 @@ module Querious
           quantile_phi = eval_scalar_arg(param_expr, eval_ns, eval_sec, cancel, ctx, "quantile parameter")
         end
 
+        # Fast ungrouped path for scalar-accumulatable aggregates (zero Hash / label_set_key allocations)
+        if expr.grouping.empty? && !expr.without? && expr.op != "stddev" && expr.op != "stdvar" && expr.op != "quantile"
+          return [] of InstantSample if input.empty?
+          agg = case expr.op
+                when "sum"
+                  s_acc = 0.0
+                  input.each { |s| s_acc += s.value }
+                  s_acc
+                when "avg"
+                  s_acc = 0.0
+                  input.each { |s| s_acc += s.value }
+                  s_acc / input.size.to_f64
+                when "min"
+                  m = input[0].value
+                  i = 1
+                  while i < input.size
+                    v = input[i].value
+                    m = v if m.nan? || (!v.nan? && v < m)
+                    i += 1
+                  end
+                  m
+                when "max"
+                  m = input[0].value
+                  i = 1
+                  while i < input.size
+                    v = input[i].value
+                    m = v if m.nan? || (!v.nan? && v > m)
+                    i += 1
+                  end
+                  m
+                when "count" then input.size.to_f64
+                when "group" then 1.0
+                else
+                  raise ParseError.new("Unsupported aggregation op: #{expr.op}")
+                end
+          return [InstantSample.new({} of String => String, eval_sec, agg)]
+        end
+
         groups = {} of String => {Hash(String, String), Array(Float64)}
         input.each do |s|
           grp_lbls = group_labels_for(s.labels, expr.grouping, expr.without?)
@@ -1138,10 +1347,73 @@ module Querious
         out
       end
 
+      private def extract_string_arg(arg : Expr, desc : String) : String
+        unless arg.is_a?(StringLit)
+          raise ParseError.new("#{desc} must be a string literal")
+        end
+        arg.value
+      end
+
+      private def expand_regex_replacement(template : String, match : Regex::MatchData) : String
+        return template unless template.includes?('$')
+        String.build(template.bytesize) do |io|
+          i = 0
+          n = template.size
+          while i < n
+            c = template[i]
+            if c == '$' && i + 1 < n
+              nxt = template[i + 1]
+              if nxt == '$'
+                io << '$'
+                i += 2
+              elsif nxt == '{'
+                close = template.index('}', i + 2)
+                if close
+                  name = template[(i + 2)...close]
+                  if idx = name.to_i32?
+                    io << (match[idx]? || "")
+                  else
+                    io << (match[name]? || "")
+                  end
+                  i = close + 1
+                else
+                  io << c
+                  i += 1
+                end
+              elsif nxt.ascii_number?
+                j = i + 1
+                while j < n && template[j].ascii_number?
+                  j += 1
+                end
+                idx = template[(i + 1)...j].to_i32
+                io << (match[idx]? || "")
+                i = j
+              elsif nxt.ascii_letter? || nxt == '_'
+                j = i + 1
+                while j < n && (template[j].ascii_alphanumeric? || template[j] == '_')
+                  j += 1
+                end
+                name = template[(i + 1)...j]
+                io << (match[name]? || "")
+                i = j
+              else
+                io << c
+                i += 1
+              end
+            else
+              io << c
+              i += 1
+            end
+          end
+        end
+      end
+
       def is_scalar_expr?(expr : Expr) : Bool
         case expr
         when NumberLit
           true
+        when UnaryExpr
+          is_scalar_expr?(expr.expr)
         when CallExpr
           expr.func == "scalar" || expr.func == "time" || expr.func == "pi"
         when BinaryExpr
@@ -1449,6 +1721,10 @@ module Querious
 
         range_ctx = prefetch_selectors(ast, start_ns, end_ns, cancellation, tenant_id)
 
+        if fused = try_eval_fused_agg_range(ast, range_ctx, start_sec, end_sec, step_sec, cancellation)
+          return fused
+        end
+
         by_key = {} of String => {Hash(String, String), Array({Float64, Float64})}
         step_idx = 0_i64
         loop do
@@ -1470,6 +1746,173 @@ module Querious
         end
 
         by_key.values.map { |(lbls, vals)| RangeSeries.new(lbls, vals) }
+      end
+
+      private def try_eval_fused_agg_range(
+        ast : Expr,
+        ctx : Evaluator::RangeEvalContext,
+        start_sec : Float64,
+        end_sec : Float64,
+        step_sec : Float64,
+        cancel : CancellationToken,
+      ) : Array(RangeSeries)?
+        return nil unless ast.is_a?(AggregateExpr)
+        return nil unless ast.grouping.empty? && !ast.without?
+        agg_op = ast.op
+        return nil unless agg_op == "sum" || agg_op == "avg" || agg_op == "min" || agg_op == "max" || agg_op == "count"
+
+        inner = ast.expr
+        return nil unless inner.is_a?(CallExpr) && inner.args.size == 1
+        mat = inner.args[0]
+        return nil unless mat.is_a?(MatrixSelector)
+
+        func = inner.func
+        case func
+        when "rate", "irate", "increase", "delta", "idelta",
+             "avg_over_time", "sum_over_time", "min_over_time", "max_over_time",
+             "count_over_time", "last_over_time", "present_over_time"
+        else
+          return nil
+        end
+
+        est_steps = ((end_sec - start_sec + 1e-9) / step_sec).floor.to_i32 + 1
+        est_steps = 1 if est_steps < 1
+        step_secs = Array(Float64).new(est_steps)
+        step_eff_ns = Array(Int64).new(est_steps)
+        offset_ns = mat.offset_ns
+        at_mod = mat.at_modifier
+
+        step_idx = 0_i64
+        loop do
+          t = start_sec + step_idx.to_f64 * step_sec
+          break if t > end_sec + 1e-9
+          step_secs << t
+          eval_ns = (t * 1_000_000_000.0).to_i64
+          step_eff_ns << Evaluator.apply_time_modifiers(eval_ns, offset_ns, at_mod, ctx)
+          step_idx += 1_i64
+        end
+
+        num_steps = step_secs.size
+        return [] of RangeSeries if num_steps == 0
+
+        series_list = ctx.series_for(Evaluator.selector_cache_key(mat.selector))
+        return [] of RangeSeries if series_list.empty?
+
+        step_acc = Array(Float64).new(num_steps, 0.0)
+        step_cnt = Array(Int32).new(num_steps, 0)
+        acc_ptr = step_acc.to_unsafe
+        cnt_ptr = step_cnt.to_unsafe
+        eff_ptr = step_eff_ns.to_unsafe
+        range_ns = mat.range_ns
+
+        is_sum_like = (agg_op == "sum" || agg_op == "avg")
+        is_min_agg = (agg_op == "min")
+        is_max_agg = (agg_op == "max")
+        is_count_agg = (agg_op == "count")
+        is_rate = (func == "rate")
+
+        series_list.each do |series|
+          cancel.check!
+          ts = series.timestamps
+          vals = series.values
+          n = ts.size
+          next if n == 0
+          ts_ptr = ts.to_unsafe
+          vals_ptr = vals.to_unsafe
+
+          left = 0
+          right = 0
+          last_eval = Int64::MIN
+
+          if is_rate && !series.has_reset? && !series.has_non_finite? && is_sum_like
+            step = 0
+            while step < num_steps
+              eff_ns = eff_ptr[step]
+              if eff_ns < last_eval
+                left = 0
+                right = 0
+              end
+              last_eval = eff_ns
+              win_start = eff_ns - range_ns
+              while right < n && ts_ptr[right] <= eff_ns
+                right += 1
+              end
+              while left < right && ts_ptr[left] < win_start
+                left += 1
+              end
+              if right - left >= 2
+                dt_ns = ts_ptr[right - 1] - ts_ptr[left]
+                if dt_ns > 0_i64
+                  v = (vals_ptr[right - 1] - vals_ptr[left]) / (dt_ns.to_f64 / 1_000_000_000.0)
+                  acc_ptr[step] += v
+                  cnt_ptr[step] += 1
+                end
+              end
+              step += 1
+            end
+          else
+            step = 0
+            while step < num_steps
+              eff_ns = eff_ptr[step]
+              if eff_ns < last_eval
+                left = 0
+                right = 0
+              end
+              last_eval = eff_ns
+              win_start = eff_ns - range_ns
+              while right < n && ts_ptr[right] <= eff_ns
+                right += 1
+              end
+              while left < right && ts_ptr[left] < win_start
+                left += 1
+              end
+              if right > left
+                if v = Evaluator.compute_range_value(func, series, left, right, eff_ns, 0.0, use_cursor_deque: false, cursor: nil)
+                  c = cnt_ptr[step]
+                  if is_sum_like
+                    acc_ptr[step] += v
+                  elsif is_min_agg
+                    if c == 0
+                      acc_ptr[step] = v
+                    else
+                      cur = acc_ptr[step]
+                      acc_ptr[step] = v if cur.nan? || (!v.nan? && v < cur)
+                    end
+                  elsif is_max_agg
+                    if c == 0
+                      acc_ptr[step] = v
+                    else
+                      cur = acc_ptr[step]
+                      acc_ptr[step] = v if cur.nan? || (!v.nan? && v > cur)
+                    end
+                  end
+                  cnt_ptr[step] = c + 1
+                end
+              end
+              step += 1
+            end
+          end
+        end
+
+        out_vals = Array({Float64, Float64}).new(num_steps)
+        step = 0
+        while step < num_steps
+          c = cnt_ptr[step]
+          if c > 0
+            v = if is_count_agg
+                  c.to_f64
+                elsif agg_op == "avg"
+                  acc_ptr[step] / c.to_f64
+                else
+                  acc_ptr[step]
+                end
+            out_vals << {step_secs.unsafe_fetch(step), v}
+          end
+          step += 1
+        end
+
+        return [] of RangeSeries if out_vals.empty?
+        [RangeSeries.new({} of String => String, out_vals)]
       end
 
       # Lists all distinct label names from `series_store` or SQL metrics table,
@@ -1571,6 +2014,65 @@ module Querious
         end
       end
 
+      private class SeriesAccum
+        getter labels : Hash(String, String)
+        getter timestamps : Array(Int64)
+        getter values : Array(Float64)
+        property? sorted : Bool = true
+        property? has_non_finite : Bool = false
+        property? has_reset : Bool = false
+
+        def initialize(@labels : Hash(String, String), initial_capacity : Int32 = 64)
+          @timestamps = Array(Int64).new(initial_capacity)
+          @values = Array(Float64).new(initial_capacity)
+        end
+
+        @[AlwaysInline]
+        def push(ts_ns : Int64, val : Float64) : Nil
+          sz = @timestamps.size
+          if sz > 0
+            @sorted = false if ts_ns < @timestamps.unsafe_fetch(sz - 1)
+            if !val.finite?
+              @has_non_finite = true
+            elsif val < @values.unsafe_fetch(sz - 1)
+              @has_reset = true
+            end
+          else
+            @has_non_finite = true unless val.finite?
+          end
+          @timestamps << ts_ns
+          @values << val
+        end
+
+        def to_cached_series : Evaluator::CachedSeries
+          Evaluator::CachedSeries.new(
+            @labels,
+            @timestamps,
+            @values,
+            is_sorted: @sorted,
+            has_non_finite: @has_non_finite,
+            has_reset: @has_reset,
+          )
+        end
+      end
+
+      @[AlwaysInline]
+      private def bytes_eq?(a : Bytes, b : Bytes) : Bool
+        len = a.size
+        return false unless len == b.size
+        return true if len == 0
+        LibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), len.to_u64) == 0
+      end
+
+      private def ts_unit_multiplier(unit : Columnar::TimeUnit) : Int64
+        case unit
+        when Columnar::TimeUnit::Second      then 1_000_000_000_i64
+        when Columnar::TimeUnit::Millisecond then 1_000_000_i64
+        when Columnar::TimeUnit::Microsecond then 1_000_i64
+        else                                      1_i64
+        end
+      end
+
       private def prefetch_selectors(
         ast : Expr,
         start_ns : Int64,
@@ -1584,13 +2086,7 @@ module Querious
         selector_data = {} of String => Array(Evaluator::CachedSeries)
         selectors.each do |sel_key, (selector, fetch_start, fetch_end)|
           cancel.check!
-          raw_series = fetch_selector_series(selector, fetch_start, fetch_end, cancel, tenant_id)
-          cached = Array(Evaluator::CachedSeries).new(raw_series.size)
-          raw_series.each do |lbls, pts|
-            next if pts.empty?
-            cached << Evaluator::CachedSeries.new(lbls, pts)
-          end
-          selector_data[sel_key] = cached
+          selector_data[sel_key] = fetch_selector_cached_series(selector, fetch_start, fetch_end, cancel, tenant_id)
         end
 
         Evaluator::RangeEvalContext.new(selector_data, start_ns, end_ns, @lookback_ns)
@@ -1608,23 +2104,27 @@ module Querious
         end
       end
 
-      private def lookup_table_schema(table_name : String) : Columnar::Schema?
+      private def lookup_table_provider(table_name : String) : TableProvider?
         parts = table_name.split('.')
         if parts.size == 1
           cat = @session.catalog?(@session.default_catalog_name)
           sch = cat.try(&.schema?(@session.default_schema_name))
-          sch.try(&.table?(parts[0])).try(&.schema)
+          sch.try(&.table?(parts[0]))
         elsif parts.size == 2
           cat = @session.catalog?(@session.default_catalog_name)
           sch = cat.try(&.schema?(parts[0]))
-          sch.try(&.table?(parts[1])).try(&.schema)
+          sch.try(&.table?(parts[1]))
         elsif parts.size == 3
           cat = @session.catalog?(parts[0])
           sch = cat.try(&.schema?(parts[1]))
-          sch.try(&.table?(parts[2])).try(&.schema)
+          sch.try(&.table?(parts[2]))
         else
           nil
         end
+      end
+
+      private def lookup_table_schema(table_name : String) : Columnar::Schema?
+        lookup_table_provider(table_name).try(&.schema)
       end
 
       private def extract_metric_name(selector : VectorSelector) : String
@@ -1702,21 +2202,29 @@ module Querious
         end
       end
 
-      # Translates a PromQL selector + time bounds into a single SQL query over
-      # the configured metric table (or normalized `datapoints` + `series`) and
-      # returns grouped `{label_map => [(time_unix_nano, value), ...]}`.
-      private def fetch_selector_series(
+      # Translates a PromQL selector + time bounds into a direct table scan
+      # (fast path for in-memory tables) or single SQL query, returning
+      # pre-grouped `Array(Evaluator::CachedSeries)` with zero per-row String/Hash
+      # allocations when consecutive rows share the same series.
+      private def fetch_selector_cached_series(
         selector : VectorSelector,
         start_ns : Int64,
         end_ns : Int64,
         cancel : CancellationToken,
         tenant_id : String? = nil,
-      ) : Hash(Hash(String, String), Array({Int64, Float64}))
+      ) : Array(Evaluator::CachedSeries)
         if stbl = @series_table
-          return fetch_normalized_selector_series(stbl, selector, start_ns, end_ns, cancel, tenant_id)
+          raw_series = fetch_normalized_selector_series(stbl, selector, start_ns, end_ns, cancel, tenant_id)
+          cached = Array(Evaluator::CachedSeries).new(raw_series.size)
+          raw_series.each do |lbls, pts|
+            next if pts.empty?
+            cached << Evaluator::CachedSeries.new(lbls, pts)
+          end
+          return cached
         end
 
-        m_schema = lookup_table_schema(@metrics_table)
+        provider = @query_runner.nil? ? lookup_table_provider(@metrics_table) : nil
+        m_schema = provider ? provider.schema : lookup_table_schema(@metrics_table)
         resolved = @table_schema.resolve_against(m_schema)
 
         ts_col_name = resolved.timestamp_column
@@ -1738,20 +2246,7 @@ module Querious
 
         start_ts = resolved.ns_to_table_ts(start_ns)
         end_ts = resolved.ns_to_table_ts_ceil(end_ns)
-
-        where_clauses = [
-          "#{ts_col_name} >= #{start_ts}",
-          "#{ts_col_name} <= #{end_ts}",
-        ]
-
-        if (tid = tenant_id) && has_tenant
-          where_clauses << "#{tenant_col_sql} = '#{escape_sql(tid)}'"
-        end
-
         metric_name = extract_metric_name(selector)
-        if !metric_name.empty? && has_name
-          where_clauses << "#{name_col_name} = '#{escape_sql(metric_name)}'"
-        end
 
         direct_cols = Set(String).new
         direct_cols.add(svc_col_sql) if has_svc
@@ -1771,6 +2266,52 @@ module Querious
           end
         end
 
+        store = @series_store
+        allowed_sids : Set(UInt64)? = nil
+        matched_entries_for_sql : Array({UInt64, Hash(String, String)})? = nil
+        if has_sid && store && sid_col_name
+          store_matchers = build_index_matchers(selector)
+          matched_entries = store.promql_match_series(store_matchers, tenant_id)
+          if matched_entries.empty? && store.promql_series_count(tenant_id) > 0
+            return [] of Evaluator::CachedSeries
+          end
+          unless matched_entries.empty?
+            matched_entries_for_sql = matched_entries
+            allowed_sids = Set(UInt64).new(matched_entries.size)
+            matched_entries.each { |(sid, _)| allowed_sids.add(sid) }
+          end
+        end
+
+        # Direct zero-SQL scan fast path for in-memory tables!
+        # Bypasses SQL string generation/parsing, LogicalOptimizer, PhysicalPlanner,
+        # and MemoryTable#compute_statistics, reading columnar arrays directly.
+        if provider.is_a?(MemoryTable) && m_schema
+          return scan_memory_table_cached_series(
+            provider, m_schema, resolved, selector,
+            start_ts, end_ts, metric_name,
+            has_tenant, tenant_col_sql,
+            has_sid, sid_col_name,
+            has_svc, svc_col_sql,
+            has_name, name_col_name,
+            has_attrs, attrs_col_sql,
+            extra_label_cols, direct_cols,
+            allowed_sids, tenant_id, cancel
+          )
+        end
+
+        where_clauses = [
+          "#{ts_col_name} >= #{start_ts}",
+          "#{ts_col_name} <= #{end_ts}",
+        ]
+
+        if (tid = tenant_id) && has_tenant
+          where_clauses << "#{tenant_col_sql} = '#{escape_sql(tid)}'"
+        end
+
+        if !metric_name.empty? && has_name
+          where_clauses << "#{name_col_name} = '#{escape_sql(metric_name)}'"
+        end
+
         selector.matchers.each do |m|
           next unless m.op.eq?
           next if m.name == "__name__"
@@ -1779,28 +2320,16 @@ module Querious
           end
         end
 
-        # Fast SeriesIndex series_id pushdown & O(1) label lookup when series_id column exists
-        store = @series_store
-        allowed_sids : Set(UInt64)? = nil
         if has_sid && store && sid_col_name
-          store_matchers = build_index_matchers(selector)
-          matched_entries = store.promql_match_series(store_matchers, tenant_id)
-          if matched_entries.empty? && store.promql_series_count(tenant_id) > 0
-            return {} of Hash(String, String) => Array({Int64, Float64})
-          end
-          unless matched_entries.empty?
-            allowed_sids = Set(UInt64).new(matched_entries.size)
-            matched_entries.each { |(sid, _)| allowed_sids.add(sid) }
-            if allowed_sids.size <= 512
-              sid_field = schema_field(m_schema, sid_col_name)
-              is_i64 = sid_field.try(&.data_type.kind.int64?) || false
-              if is_i64
-                in_list = matched_entries.map { |(sid, _)| sid.to_i64!.to_s }.join(", ")
-                where_clauses << "#{sid_col_name} IN (#{in_list})"
-              elsif matched_entries.all? { |(sid, _)| sid <= Int64::MAX.to_u64 }
-                in_list = matched_entries.map { |(sid, _)| sid.to_s }.join(", ")
-                where_clauses << "#{sid_col_name} IN (#{in_list})"
-              end
+          if (me = matched_entries_for_sql) && (asids = allowed_sids) && asids.size <= 512
+            sid_field = schema_field(m_schema, sid_col_name)
+            is_i64 = sid_field.try(&.data_type.kind.int64?) || false
+            if is_i64
+              in_list = me.map { |(sid, _)| sid.to_i64!.to_s }.join(", ")
+              where_clauses << "#{sid_col_name} IN (#{in_list})"
+            elsif me.all? { |(sid, _)| sid <= Int64::MAX.to_u64 }
+              in_list = me.map { |(sid, _)| sid.to_s }.join(", ")
+              where_clauses << "#{sid_col_name} IN (#{in_list})"
             end
           end
         elsif has_attrs
@@ -1817,100 +2346,30 @@ module Querious
         sql = "SELECT #{select_cols.join(", ")} FROM #{@metrics_table} WHERE #{where_clauses.join(" AND ")}"
 
         stream = execute_sql_stream(sql, tenant_id, cancel)
-        grouped = {} of String => {Hash(String, String), Array({Int64, Float64})}
-        sid_cache = {} of UInt64 => {Hash(String, String), Bool, String}
-        tuple_cache = {} of {String, String, String} => {Hash(String, String), Bool, String}
+        accum_list = [] of SeriesAccum
+        grouped = {} of String => SeriesAccum
+        sid_cache = {} of UInt64 => {Bool, SeriesAccum?}
+        bytes_tuple_cache = {} of {Bytes, Bytes, Bytes} => {Bool, SeriesAccum?}
+        owned_keys = [] of String
         filter_tenant_via_store = !tenant_id.nil? && !has_tenant && !store.nil?
 
         begin
           stream.each_batch do |batch|
             begin
-              ts_col = batch[ts_col_name]
-              val_col = batch[val_col_name]
-              sid_col = (has_sid && sid_col_name) ? batch[sid_col_name] : nil
-              svc_col = has_svc ? batch[svc_col_sql].as(Columnar::Utf8ViewArray) : nil
-              name_col = has_name ? batch[name_col_name].as(Columnar::Utf8ViewArray) : nil
-              attrs_col = has_attrs ? batch[attrs_col_sql].as(Columnar::Utf8ViewArray) : nil
-              extra_cols = extra_label_cols.map { |lc| {lc, batch[lc].as(Columnar::Utf8ViewArray)} }
-
-              Evaluator.each_logical_row(batch) do |r|
-                lbls : Hash(String, String)? = nil
-                matched = false
-                key = ""
-
-                if sid_c = sid_col
-                  sid = read_series_id(sid_c, r)
-                  if allowed = allowed_sids
-                    next unless allowed.includes?(sid)
-                  end
-                  if cached = sid_cache[sid]?
-                    lbls, matched, key = cached
-                  else
-                    if s = store
-                      if pre = s.promql_labels_for(sid, tenant_id)
-                        lbls = pre
-                      end
-                    end
-                    unless lbls
-                      if name_c = name_col
-                        n_str = String.new(name_c.raw_bytes(r))
-                        sv_str = svc_col ? String.new(svc_col.raw_bytes(r)) : ""
-                        at_str = attrs_col ? String.new(attrs_col.raw_bytes(r)) : "{}"
-                        lbls = Evaluator.build_row_labels(n_str, sv_str, at_str)
-                      end
-                    end
-                    if l = lbls
-                      matched = Evaluator.matches_selector?(l, selector)
-                      key = matched ? Evaluator.label_set_key(l) : ""
-                      sid_cache[sid] = {l, matched, key}
-                    else
-                      sid_cache[sid] = { {} of String => String, false, "" }
-                    end
-                  end
-                elsif extra_cols.empty?
-                  n_str = name_col ? String.new(name_col.raw_bytes(r)) : ""
-                  sv_str = svc_col ? String.new(svc_col.raw_bytes(r)) : ""
-                  at_str = attrs_col ? String.new(attrs_col.raw_bytes(r)) : "{}"
-                  tkey = {n_str, sv_str, at_str}
-                  if cached = tuple_cache[tkey]?
-                    lbls, matched, key = cached
-                  else
-                    if filter_tenant_via_store && (tid = tenant_id) && (s = store)
-                      unless s.promql_has_series_tuple?(tid, n_str, sv_str, at_str)
-                        tuple_cache[tkey] = { {} of String => String, false, "" }
-                        next
-                      end
-                    end
-                    l = Evaluator.build_row_labels(n_str, sv_str, at_str)
-                    matched = Evaluator.matches_selector?(l, selector)
-                    key = matched ? Evaluator.label_set_key(l) : ""
-                    lbls = l
-                    tuple_cache[tkey] = {l, matched, key}
-                  end
-                else
-                  n_str = name_col ? String.new(name_col.raw_bytes(r)) : ""
-                  sv_str = svc_col ? String.new(svc_col.raw_bytes(r)) : ""
-                  at_str = attrs_col ? String.new(attrs_col.raw_bytes(r)) : "{}"
-                  extras = {} of String => String
-                  extra_cols.each do |(lc, col_arr)|
-                    unless col_arr.null?(r)
-                      extras[lc] = String.new(col_arr.raw_bytes(r))
-                    end
-                  end
-                  l = Evaluator.build_row_labels(n_str, sv_str, at_str, extras)
-                  matched = Evaluator.matches_selector?(l, selector)
-                  key = matched ? Evaluator.label_set_key(l) : ""
-                  lbls = l
-                end
-
-                next unless matched && lbls
-                entry = grouped[key]?
-                unless entry
-                  entry = {lbls, [] of {Int64, Float64}}
-                  grouped[key] = entry
-                end
-                entry[1] << {Evaluator.read_timestamp_ns(ts_col, r, resolved), Evaluator.read_numeric_value(val_col, r)}
-              end
+              consume_metrics_batch(
+                batch, resolved, selector,
+                ts_col_name, val_col_name,
+                has_sid ? sid_col_name : nil,
+                has_svc ? svc_col_sql : nil,
+                has_name ? name_col_name : nil,
+                has_attrs ? attrs_col_sql : nil,
+                extra_label_cols,
+                allowed_sids, tenant_id, filter_tenant_via_store,
+                accum_list, grouped, sid_cache, bytes_tuple_cache, owned_keys,
+                filter_ts: false, start_ts: start_ts, end_ts: end_ts,
+                tenant_col_name: nil, tenant_bytes: nil,
+                metric_name_bytes: nil, direct_eq_filters: nil,
+              )
             ensure
               batch.release
             end
@@ -1919,9 +2378,407 @@ module Querious
           stream.close
         end
 
-        result = {} of Hash(String, String) => Array({Int64, Float64})
-        grouped.each_value { |(lbls, pts)| result[lbls] = pts }
-        result
+        cached = Array(Evaluator::CachedSeries).new(accum_list.size)
+        accum_list.each do |acc|
+          next if acc.timestamps.empty?
+          cached << acc.to_cached_series
+        end
+        cached
+      end
+
+      private def scan_memory_table_cached_series(
+        table : MemoryTable,
+        m_schema : Columnar::Schema,
+        resolved : MetricTableSchema,
+        selector : VectorSelector,
+        start_ts : Int64,
+        end_ts : Int64,
+        metric_name : String,
+        has_tenant : Bool,
+        tenant_col_sql : String,
+        has_sid : Bool,
+        sid_col_name : String?,
+        has_svc : Bool,
+        svc_col_sql : String,
+        has_name : Bool,
+        name_col_name : String,
+        has_attrs : Bool,
+        attrs_col_sql : String,
+        extra_label_cols : Array(String),
+        direct_cols : Set(String),
+        allowed_sids : Set(UInt64)?,
+        tenant_id : String?,
+        cancel : CancellationToken,
+      ) : Array(Evaluator::CachedSeries)
+        ts_col_name = resolved.timestamp_column
+        val_col_name = resolved.value_column
+        tenant_bytes : Bytes? = (tenant_id && has_tenant) ? tenant_id.to_slice : nil
+        metric_name_bytes : Bytes? = (!metric_name.empty? && has_name) ? metric_name.to_slice : nil
+
+        direct_eq_filters : Array({String, Bytes})? = nil
+        selector.matchers.each do |m|
+          next unless m.op.eq?
+          next if m.name == "__name__"
+          if direct_cols.includes?(m.name) && !m_schema.index_of?(m.name).nil?
+            direct_eq_filters ||= [] of {String, Bytes}
+            direct_eq_filters << {m.name, m.value.to_slice}
+          end
+        end
+
+        accum_list = [] of SeriesAccum
+        grouped = {} of String => SeriesAccum
+        sid_cache = {} of UInt64 => {Bool, SeriesAccum?}
+        bytes_tuple_cache = {} of {Bytes, Bytes, Bytes} => {Bool, SeriesAccum?}
+        owned_keys = [] of String
+        filter_tenant_via_store = !tenant_id.nil? && !has_tenant && !@series_store.nil?
+
+        table.batches.each do |batch|
+          cancel.check!
+          next if batch.empty?
+          consume_metrics_batch(
+            batch, resolved, selector,
+            ts_col_name, val_col_name,
+            has_sid ? sid_col_name : nil,
+            has_svc ? svc_col_sql : nil,
+            has_name ? name_col_name : nil,
+            has_attrs ? attrs_col_sql : nil,
+            extra_label_cols,
+            allowed_sids, tenant_id, filter_tenant_via_store,
+            accum_list, grouped, sid_cache, bytes_tuple_cache, owned_keys,
+            filter_ts: true, start_ts: start_ts, end_ts: end_ts,
+            tenant_col_name: (tenant_bytes ? tenant_col_sql : nil), tenant_bytes: tenant_bytes,
+            metric_name_bytes: metric_name_bytes, direct_eq_filters: direct_eq_filters,
+          )
+        end
+
+        cached = Array(Evaluator::CachedSeries).new(accum_list.size)
+        accum_list.each do |acc|
+          next if acc.timestamps.empty?
+          cached << acc.to_cached_series
+        end
+        cached
+      end
+
+      private def consume_metrics_batch(
+        batch : Columnar::RecordBatch,
+        resolved : MetricTableSchema,
+        selector : VectorSelector,
+        ts_col_name : String,
+        val_col_name : String,
+        sid_col_name : String?,
+        svc_col_name : String?,
+        name_col_name : String?,
+        attrs_col_name : String?,
+        extra_label_cols : Array(String),
+        allowed_sids : Set(UInt64)?,
+        tenant_id : String?,
+        filter_tenant_via_store : Bool,
+        accum_list : Array(SeriesAccum),
+        grouped : Hash(String, SeriesAccum),
+        sid_cache : Hash(UInt64, {Bool, SeriesAccum?}),
+        bytes_tuple_cache : Hash({Bytes, Bytes, Bytes}, {Bool, SeriesAccum?}),
+        owned_keys : Array(String),
+        filter_ts : Bool,
+        start_ts : Int64,
+        end_ts : Int64,
+        tenant_col_name : String?,
+        tenant_bytes : Bytes?,
+        metric_name_bytes : Bytes?,
+        direct_eq_filters : Array({String, Bytes})?,
+      ) : Nil
+        ts_col = batch[ts_col_name]
+        val_col = batch[val_col_name]
+        sid_col = sid_col_name ? batch[sid_col_name] : nil
+        svc_col = svc_col_name ? batch[svc_col_name].as(Columnar::Utf8ViewArray) : nil
+        name_col = name_col_name ? batch[name_col_name].as(Columnar::Utf8ViewArray) : nil
+        attrs_col = attrs_col_name ? batch[attrs_col_name].as(Columnar::Utf8ViewArray) : nil
+        tenant_col = tenant_col_name ? batch[tenant_col_name].as(Columnar::Utf8ViewArray) : nil
+        extra_cols = extra_label_cols.empty? ? nil : extra_label_cols.map { |lc| {lc, batch[lc].as(Columnar::Utf8ViewArray)} }
+        eq_col_filters = direct_eq_filters ? direct_eq_filters.map { |(cname, cbytes)| {batch[cname].as(Columnar::Utf8ViewArray), cbytes} } : nil
+
+        store = @series_store
+        ts_mult = ts_unit_multiplier(resolved.timestamp_unit)
+
+        # Ultra-fast specialized tight loop: Int64 timestamps, Float64 values,
+        # no selection vector, no nulls on ts/val, no series_id, no extra label columns.
+        if ts_col.is_a?(Columnar::Int64Array) &&
+           val_col.is_a?(Columnar::Float64Array) &&
+           batch.selection.nil? &&
+           ts_col.null_count == 0 &&
+           val_col.null_count == 0 &&
+           sid_col.nil? &&
+           extra_cols.nil?
+          ts_ptr = ts_col.values_ptr
+          val_ptr = val_col.values_ptr
+          nrows = batch.physical_row_count
+          name_has_nulls = name_col ? (name_col.null_count > 0) : false
+          svc_has_nulls = svc_col ? (svc_col.null_count > 0) : false
+          attrs_has_nulls = attrs_col ? (attrs_col.null_count > 0) : false
+          tenant_has_nulls = tenant_col ? (tenant_col.null_count > 0) : false
+
+          has_prev = false
+          prev_n = Bytes.empty
+          prev_sv = Bytes.empty
+          prev_at = Bytes.empty
+          prev_matched = false
+          prev_accum : SeriesAccum? = nil
+
+          r = 0
+          while r < nrows
+            raw_ts = ts_ptr[r]
+            if filter_ts && (raw_ts < start_ts || raw_ts > end_ts)
+              r += 1
+              next
+            end
+            if tb = tenant_bytes
+              if tc = tenant_col
+                if (tenant_has_nulls && tc.null?(r)) || !tc.equals_bytes?(r, tb)
+                  r += 1
+                  next
+                end
+              end
+            end
+            if mnb = metric_name_bytes
+              if nc = name_col
+                if (name_has_nulls && nc.null?(r)) || !nc.equals_bytes?(r, mnb)
+                  r += 1
+                  next
+                end
+              end
+            end
+            if eqf = eq_col_filters
+              eq_ok = true
+              eqf.each do |(fcol, fbytes)|
+                if fcol.null?(r) || !fcol.equals_bytes?(r, fbytes)
+                  eq_ok = false
+                  break
+                end
+              end
+              unless eq_ok
+                r += 1
+                next
+              end
+            end
+
+            n_b = (nc = name_col) ? ((name_has_nulls && nc.null?(r)) ? Bytes.empty : nc.raw_bytes(r)) : Bytes.empty
+            sv_b = (sc = svc_col) ? ((svc_has_nulls && sc.null?(r)) ? Bytes.empty : sc.raw_bytes(r)) : Bytes.empty
+            at_b = (ac = attrs_col) ? ((attrs_has_nulls && ac.null?(r)) ? Bytes.empty : ac.raw_bytes(r)) : Bytes.empty
+
+            if has_prev && bytes_eq?(n_b, prev_n) && bytes_eq?(sv_b, prev_sv) && bytes_eq?(at_b, prev_at)
+              if prev_matched && (p_acc = prev_accum)
+                p_acc.push(raw_ts &* ts_mult, val_ptr[r])
+              end
+              r += 1
+              next
+            end
+
+            tkey = {n_b, sv_b, at_b}
+            if cached = bytes_tuple_cache[tkey]?
+              matched, c_acc = cached
+              has_prev = true
+              prev_n = n_b
+              prev_sv = sv_b
+              prev_at = at_b
+              prev_matched = matched
+              prev_accum = c_acc
+              if matched && c_acc
+                c_acc.push(raw_ts &* ts_mult, val_ptr[r])
+              end
+            else
+              n_str = n_b.empty? ? "" : String.new(n_b)
+              sv_str = sv_b.empty? ? "" : String.new(sv_b)
+              at_str = at_b.empty? ? "{}" : String.new(at_b)
+              owned_n = n_str.to_slice
+              owned_sv = sv_str.to_slice
+              owned_at = at_b.empty? ? Bytes.empty : at_str.to_slice
+              owned_keys << n_str unless n_str.empty?
+              owned_keys << sv_str unless sv_str.empty?
+              owned_keys << at_str unless at_b.empty?
+              owned_tkey = {owned_n, owned_sv, owned_at}
+
+              if filter_tenant_via_store && (tid = tenant_id) && (s = store)
+                unless s.promql_has_series_tuple?(tid, n_str, sv_str, at_str)
+                  bytes_tuple_cache[owned_tkey] = {false, nil}
+                  has_prev = true
+                  prev_n = owned_n
+                  prev_sv = owned_sv
+                  prev_at = owned_at
+                  prev_matched = false
+                  prev_accum = nil
+                  r += 1
+                  next
+                end
+              end
+
+              l = Evaluator.build_row_labels(n_str, sv_str, at_str)
+              matched = Evaluator.matches_selector?(l, selector)
+              new_acc : SeriesAccum? = nil
+              if matched
+                key = Evaluator.label_set_key(l)
+                new_acc = grouped[key]?
+                unless new_acc
+                  new_acc = SeriesAccum.new(l, initial_capacity: 64)
+                  grouped[key] = new_acc
+                  accum_list << new_acc
+                end
+                new_acc.push(raw_ts &* ts_mult, val_ptr[r])
+              end
+              bytes_tuple_cache[owned_tkey] = {matched, new_acc}
+              has_prev = true
+              prev_n = owned_n
+              prev_sv = owned_sv
+              prev_at = owned_at
+              prev_matched = matched
+              prev_accum = new_acc
+            end
+            r += 1
+          end
+          return
+        end
+
+        # General path (handles series_id, extra label columns, selection vectors, non-Int64/Float64 columns)
+        Evaluator.each_logical_row(batch) do |r|
+          next if ts_col.null?(r) || val_col.null?(r)
+
+          ts_ns = if filter_ts
+                    raw_t = case ts_col
+                            when Columnar::Int64Array  then ts_col.raw_value(r)
+                            when Columnar::Int32Array  then ts_col.raw_value(r).to_i64
+                            when Columnar::UInt64Array then ts_col.raw_value(r).to_i64
+                            else                            raise Querious::Error.new("Unsupported metric timestamp column type: #{ts_col.data_type}")
+                            end
+                    next if raw_t < start_ts || raw_t > end_ts
+                    raw_t &* ts_mult
+                  else
+                    Evaluator.read_timestamp_ns(ts_col, r, resolved)
+                  end
+
+          if tb = tenant_bytes
+            if tc = tenant_col
+              next if tc.null?(r) || !tc.equals_bytes?(r, tb)
+            end
+          end
+          if mnb = metric_name_bytes
+            if nc = name_col
+              next if nc.null?(r) || !nc.equals_bytes?(r, mnb)
+            end
+          end
+          if eqf = eq_col_filters
+            eq_ok = true
+            eqf.each do |(fcol, fbytes)|
+              if fcol.null?(r) || !fcol.equals_bytes?(r, fbytes)
+                eq_ok = false
+                break
+              end
+            end
+            next unless eq_ok
+          end
+
+          acc : SeriesAccum? = nil
+          matched = false
+
+          if sid_c = sid_col
+            sid = read_series_id(sid_c, r)
+            if allowed = allowed_sids
+              next unless allowed.includes?(sid)
+            end
+            if cached = sid_cache[sid]?
+              matched, acc = cached
+            else
+              lbls : Hash(String, String)? = nil
+              if s = store
+                if pre = s.promql_labels_for(sid, tenant_id)
+                  lbls = pre
+                end
+              end
+              unless lbls
+                if name_c = name_col
+                  n_str = String.new(name_c.raw_bytes(r))
+                  sv_str = svc_col ? String.new(svc_col.raw_bytes(r)) : ""
+                  at_str = attrs_col ? String.new(attrs_col.raw_bytes(r)) : "{}"
+                  lbls = Evaluator.build_row_labels(n_str, sv_str, at_str)
+                end
+              end
+              if l = lbls
+                matched = Evaluator.matches_selector?(l, selector)
+                if matched
+                  key = Evaluator.label_set_key(l)
+                  acc = grouped[key]?
+                  unless acc
+                    acc = SeriesAccum.new(l, initial_capacity: 64)
+                    grouped[key] = acc
+                    accum_list << acc
+                  end
+                end
+                sid_cache[sid] = {matched, acc}
+              else
+                sid_cache[sid] = {false, nil}
+              end
+            end
+          elsif extra_cols.nil?
+            n_b = (nc = name_col) ? (nc.null?(r) ? Bytes.empty : nc.raw_bytes(r)) : Bytes.empty
+            sv_b = (sc = svc_col) ? (sc.null?(r) ? Bytes.empty : sc.raw_bytes(r)) : Bytes.empty
+            at_b = (ac = attrs_col) ? (ac.null?(r) ? Bytes.empty : ac.raw_bytes(r)) : Bytes.empty
+            tkey = {n_b, sv_b, at_b}
+            if cached = bytes_tuple_cache[tkey]?
+              matched, acc = cached
+            else
+              n_str = n_b.empty? ? "" : String.new(n_b)
+              sv_str = sv_b.empty? ? "" : String.new(sv_b)
+              at_str = at_b.empty? ? "{}" : String.new(at_b)
+              owned_n = n_str.to_slice
+              owned_sv = sv_str.to_slice
+              owned_at = at_b.empty? ? Bytes.empty : at_str.to_slice
+              owned_keys << n_str unless n_str.empty?
+              owned_keys << sv_str unless sv_str.empty?
+              owned_keys << at_str unless at_b.empty?
+              owned_tkey = {owned_n, owned_sv, owned_at}
+
+              if filter_tenant_via_store && (tid = tenant_id) && (s = store)
+                unless s.promql_has_series_tuple?(tid, n_str, sv_str, at_str)
+                  bytes_tuple_cache[owned_tkey] = {false, nil}
+                  next
+                end
+              end
+              l = Evaluator.build_row_labels(n_str, sv_str, at_str)
+              matched = Evaluator.matches_selector?(l, selector)
+              if matched
+                key = Evaluator.label_set_key(l)
+                acc = grouped[key]?
+                unless acc
+                  acc = SeriesAccum.new(l, initial_capacity: 64)
+                  grouped[key] = acc
+                  accum_list << acc
+                end
+              end
+              bytes_tuple_cache[owned_tkey] = {matched, acc}
+            end
+          else
+            n_str = name_col ? String.new(name_col.raw_bytes(r)) : ""
+            sv_str = svc_col ? String.new(svc_col.raw_bytes(r)) : ""
+            at_str = attrs_col ? String.new(attrs_col.raw_bytes(r)) : "{}"
+            extras = {} of String => String
+            extra_cols.each do |(lc, col_arr)|
+              unless col_arr.null?(r)
+                extras[lc] = String.new(col_arr.raw_bytes(r))
+              end
+            end
+            l = Evaluator.build_row_labels(n_str, sv_str, at_str, extras)
+            matched = Evaluator.matches_selector?(l, selector)
+            if matched
+              key = Evaluator.label_set_key(l)
+              acc = grouped[key]?
+              unless acc
+                acc = SeriesAccum.new(l, initial_capacity: 64)
+                grouped[key] = acc
+                accum_list << acc
+              end
+            end
+          end
+
+          next unless matched && acc
+          acc.push(ts_ns, Evaluator.read_numeric_value(val_col, r))
+        end
       end
 
       private def fetch_normalized_selector_series(

@@ -311,6 +311,31 @@ module Querious
       end
     end
 
+    class StringLit < Expr
+      getter value : String
+
+      def initialize(@value : String)
+      end
+
+      def to_s(io : IO) : Nil
+        io << @value.inspect
+      end
+    end
+
+    class UnaryExpr < Expr
+      getter op : String
+      getter expr : Expr
+
+      def initialize(@op : String, @expr : Expr)
+      end
+
+      def to_s(io : IO) : Nil
+        io << '(' << @op
+        @expr.to_s(io)
+        io << ')'
+      end
+    end
+
     class VectorSelector < Expr
       getter metric_name : String
       getter matchers : Array(Matcher)
@@ -475,24 +500,38 @@ module Querious
     # Parses PromQL duration literals such as `5m`, `30s`, `1h30m`, `500ms`.
     def self.parse_duration_ns(raw : String, allow_zero : Bool = false) : Int64
       raise ParseError.new("Empty PromQL duration") if raw.empty?
-      total = 0_i64
+      bytes = raw.to_slice
+      len = bytes.size
       pos = 0
-      while pos < raw.size
-        m = /(\d+)(ms|s|m|h|d|w|y)/.match(raw, pos, Regex::MatchOptions::ANCHORED)
-        raise ParseError.new("Invalid PromQL duration: #{raw.inspect}") unless m
-        num = m[1].to_i64
-        unit_ns = case m[2]
-                  when "ms" then 1_000_000_i64
-                  when "s"  then 1_000_000_000_i64
-                  when "m"  then 60_i64 * 1_000_000_000_i64
-                  when "h"  then 3_600_i64 * 1_000_000_000_i64
-                  when "d"  then 86_400_i64 * 1_000_000_000_i64
-                  when "w"  then 7_i64 * 86_400_i64 * 1_000_000_000_i64
-                  when "y"  then 365_i64 * 86_400_i64 * 1_000_000_000_i64
-                  else           raise ParseError.new("Unknown duration unit: #{m[2]}")
+      total = 0_i64
+      while pos < len
+        num_start = pos
+        num = 0_i64
+        while pos < len
+          b = bytes[pos]
+          break unless b >= 48_u8 && b <= 57_u8
+          num = num &* 10_i64 &+ (b - 48_u8).to_i64
+          pos += 1
+        end
+        raise ParseError.new("Invalid PromQL duration: #{raw.inspect}") if pos == num_start || pos >= len
+
+        b0 = bytes[pos]
+        unit_ns = if b0 == 'm'.ord.to_u8 && pos + 1 < len && bytes[pos + 1] == 's'.ord.to_u8
+                    pos += 2
+                    1_000_000_i64
+                  else
+                    pos += 1
+                    case b0
+                    when 's'.ord.to_u8 then 1_000_000_000_i64
+                    when 'm'.ord.to_u8 then 60_i64 * 1_000_000_000_i64
+                    when 'h'.ord.to_u8 then 3_600_i64 * 1_000_000_000_i64
+                    when 'd'.ord.to_u8 then 86_400_i64 * 1_000_000_000_i64
+                    when 'w'.ord.to_u8 then 7_i64 * 86_400_i64 * 1_000_000_000_i64
+                    when 'y'.ord.to_u8 then 365_i64 * 86_400_i64 * 1_000_000_000_i64
+                    else                    raise ParseError.new("Invalid PromQL duration: #{raw.inspect}")
+                    end
                   end
         total += num * unit_ns
-        pos = m.end(0)
       end
       raise ParseError.new("Empty PromQL duration") if !allow_zero && total <= 0_i64
       total

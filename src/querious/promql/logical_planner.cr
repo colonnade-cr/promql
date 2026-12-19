@@ -550,6 +550,25 @@ module Querious
               return ::Querious::Plan::Limit.new(sorted, 0_i64, k)
             end
           end
+        when UnaryExpr
+          if ast.op == "+"
+            return plan_expr(ast.expr, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: drop_metric_name)
+          elsif ast.op == "-" && !Evaluator.is_scalar_expr?(ast.expr)
+            inner = plan_expr(ast.expr, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: true)
+            val_expr = ::Querious::BinaryExpr.new(
+              ::Querious::LiteralExpr.new(::Querious::ScalarValue.from(-1.0)),
+              ::Querious::BinaryOp::Mul,
+              ::Querious::ColumnExpr.new("value"),
+            ).alias("value")
+            return ::Querious::Plan::Projection.new(
+              inner,
+              [
+                ::Querious::ColumnExpr.new("timestamp").as(::Querious::LogicalExpr),
+                ::Querious::ColumnExpr.new("labels").as(::Querious::LogicalExpr),
+                val_expr.as(::Querious::LogicalExpr),
+              ],
+            )
+          end
         when BinaryExpr
           # Push scalar filter comparison `vec <cmp> literal` (without `bool`) into `Plan::Filter`!
           if !ast.matching.return_bool? && (cmp_op = SCALAR_CMP_MAP[ast.op]?)

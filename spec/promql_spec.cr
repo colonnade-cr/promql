@@ -129,8 +129,39 @@ describe Querious::PromQL do
       sub.should be_a(Querious::PromQL::CallExpr)
       sub.as(Querious::PromQL::CallExpr).args[0].should be_a(Querious::PromQL::SubqueryExpr)
 
+      # Unary negation / plus & numeric literal folding (matching promql-parser)
+      neg_vec = Querious::PromQL::Parser.parse("-http_requests_total")
+      neg_vec.should be_a(Querious::PromQL::UnaryExpr)
+      neg_vec.as(Querious::PromQL::UnaryExpr).op.should eq("-")
+      neg_vec.as(Querious::PromQL::UnaryExpr).expr.should be_a(Querious::PromQL::VectorSelector)
+
+      pos_vec = Querious::PromQL::Parser.parse("+http_requests_total")
+      pos_vec.should be_a(Querious::PromQL::VectorSelector)
+
+      neg_num = Querious::PromQL::Parser.parse("-42.5")
+      neg_num.should be_a(Querious::PromQL::NumberLit)
+      neg_num.as(Querious::PromQL::NumberLit).value.should eq(-42.5)
+
+      neg_pow = Querious::PromQL::Parser.parse("-a ^ b")
+      neg_pow.should be_a(Querious::PromQL::UnaryExpr)
+      neg_pow.as(Querious::PromQL::UnaryExpr).expr.should be_a(Querious::PromQL::BinaryExpr)
+
+      # String literals & label_replace / label_join function arguments
+      str_lit = Querious::PromQL::Parser.parse(%("hello\\nworld"))
+      str_lit.should be_a(Querious::PromQL::StringLit)
+      str_lit.as(Querious::PromQL::StringLit).value.should eq("hello\nworld")
+
+      lr = Querious::PromQL::Parser.parse(%(label_replace(up, "host", "$1", "instance", "(.*):.*")))
+      lr.should be_a(Querious::PromQL::CallExpr)
+      lr_call = lr.as(Querious::PromQL::CallExpr)
+      lr_call.func.should eq("label_replace")
+      lr_call.args.size.should eq(5)
+      lr_call.args[1].as(Querious::PromQL::StringLit).value.should eq("host")
+      lr_call.args[4].as(Querious::PromQL::StringLit).value.should eq("(.*):.*")
+
       expect_raises(Querious::PromQL::ParseError) { Querious::PromQL::Parser.parse("sum(") }
       expect_raises(Querious::PromQL::ParseError) { Querious::PromQL::Parser.parse("a b") }
+      expect_raises(Querious::PromQL::ParseError) { Querious::PromQL::Parser.parse(%("unterminated)) }
     end
   end
 
@@ -163,6 +194,30 @@ describe Querious::PromQL do
           range_res = engine.query_range("http_requests_total", base_s.to_f64, eval_t, 60.0, tenant_id: "acme")
           range_res.size.should eq(2)
           range_res.each { |rs| rs.values.size.should eq(2) }
+
+          # Unary negation drops __name__ and negates sample values
+          neg_res = engine.query_instant(%(-http_requests_total{instance="a"}), eval_t, tenant_id: "acme")
+          neg_res.size.should eq(1)
+          neg_res[0].value.should be_close(-220.0, 1e-6)
+          neg_res[0].labels.has_key?("__name__").should be_false
+
+          # label_replace & label_join with StringLit arguments
+          lr_res = engine.query_instant(
+            %(label_replace(http_requests_total{instance="a"}, "node", "host-$1", "instance", "(.*)")),
+            eval_t,
+            tenant_id: "acme",
+          )
+          lr_res.size.should eq(1)
+          lr_res[0].labels["node"].should eq("host-a")
+          lr_res[0].value.should be_close(220.0, 1e-6)
+
+          lj_res = engine.query_instant(
+            %(label_join(http_requests_total{instance="a"}, "full", "-", "service_name", "env", "instance")),
+            eval_t,
+            tenant_id: "acme",
+          )
+          lj_res.size.should eq(1)
+          lj_res[0].labels["full"].should eq("api-prod-a")
 
           engine.label_names(tenant_id: "acme").should contain("env")
           engine.label_values("instance", tenant_id: "acme").should eq(["a", "b"])
@@ -331,7 +386,20 @@ describe Querious::PromQL do
           unless_rows = collect_prom_rows(session, planner.plan(%{cpu_usage unless cpu_usage{host="h2"}}, eval_t, tenant_id: "acme"))
           unless_rows.size.should eq(2)
 
-          # 7. Range plan (`plan_range`) with pushed-down Aggregate across multiple steps
+          # 7. Unary negation & label_replace through LogicalPlanner
+          neg_plan = planner.plan(%(-cpu_usage{host="h1"}), eval_t, tenant_id: "acme")
+          neg_plan.explain.should start_with("Projection:")
+          neg_rows = collect_prom_rows(session, neg_plan)
+          neg_rows.size.should eq(1)
+          neg_rows[0][2].should be_close(-60.0, 1e-6)
+          JSON.parse(neg_rows[0][1]).as_h.has_key?("__name__").should be_false
+
+          lr_plan = planner.plan(%(label_replace(cpu_usage{host="h1"}, "tag", "$1-prod", "host", "(.*)")), eval_t, tenant_id: "acme")
+          lr_rows = collect_prom_rows(session, lr_plan)
+          lr_rows.size.should eq(1)
+          JSON.parse(lr_rows[0][1])["tag"].as_s.should eq("h1-prod")
+
+          # 8. Range plan (`plan_range`) with pushed-down Aggregate across multiple steps
           range_plan = planner.plan_range("sum by (service_name) (cpu_usage)", base_s.to_f64, eval_t, 30.0, tenant_id: "acme")
           range_rows = collect_prom_rows(session, range_plan)
           range_rows.size.should be >= 3
