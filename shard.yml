@@ -1,0 +1,20 @@
+name: querious-promql
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal PromQL parser, logical/physical query planner, vectorized evaluator,
+  and Prometheus/Grafana HTTP API handler for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-engine:
+    github: querious-cr/engine
+    branch: main
+  querious-functions:
+    github: querious-cr/functions
+    branch: main
