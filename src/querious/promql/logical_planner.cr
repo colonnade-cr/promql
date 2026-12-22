@@ -1,16 +1,15 @@
 require "querious-engine"
 require "./ast"
-require "./parser"
 require "./engine"
 
 module Querious
   module PromQL
     # Canonical columnar output schema for all PromQL logical & physical plans:
     # `(timestamp: Int64 epoch ns, labels: Utf8View canonical JSON, value: Float64)`.
-    PROMQL_SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("timestamp", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("labels", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("value", Columnar::DataType.float64, nullable: false),
+    PROMQL_SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("timestamp", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("labels", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
     ])
 
     # Optional label projection applied by `PromEvalExec` when an outer PromQL
@@ -82,7 +81,7 @@ module Querious
         end
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         PROMQL_SCHEMA
       end
 
@@ -125,7 +124,7 @@ module Querious
     # Pulls columnar batches from its child relational scan plans (`FilterExec` /
     # `ProjectionExec` / `TableScan`), caches sorted per-series arrays in memory,
     # runs the shared O(S + T) vectorized PromQL `Evaluator`, and emits standard
-    # off-GC `Columnar::RecordBatch`es allocated from `TaskContext#memory_pool`.
+    # off-GC `Arrow::RecordBatch`es allocated from `TaskContext#memory_pool`.
     class PromEvalExec < ::Querious::ExecutionPlan
       getter expr : Expr
       getter start_ns : Int64
@@ -150,7 +149,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         PROMQL_SCHEMA
       end
 
@@ -231,13 +230,13 @@ module Querious
               in_schema = batch.schema
               ts_col = batch[ts_col_name]
               val_col = batch[val_col_name]
-              name_col = in_schema.index_of?(name_col_name) ? batch[name_col_name].as(Columnar::Utf8ViewArray) : nil
-              svc_col = (svc_col_name && in_schema.index_of?(svc_col_name)) ? batch[svc_col_name].as(Columnar::Utf8ViewArray) : nil
-              attrs_col = (attrs_col_name && in_schema.index_of?(attrs_col_name)) ? batch[attrs_col_name].as(Columnar::Utf8ViewArray) : nil
-              extra_cols = [] of {String, Columnar::Utf8ViewArray}
+              name_col = in_schema.index_of?(name_col_name) ? batch[name_col_name].as(Arrow::Utf8ViewArray) : nil
+              svc_col = (svc_col_name && in_schema.index_of?(svc_col_name)) ? batch[svc_col_name].as(Arrow::Utf8ViewArray) : nil
+              attrs_col = (attrs_col_name && in_schema.index_of?(attrs_col_name)) ? batch[attrs_col_name].as(Arrow::Utf8ViewArray) : nil
+              extra_cols = [] of {String, Arrow::Utf8ViewArray}
               extra_label_cols.each do |lc|
                 if in_schema.index_of?(lc)
-                  extra_cols << {lc, batch[lc].as(Columnar::Utf8ViewArray)}
+                  extra_cols << {lc, batch[lc].as(Arrow::Utf8ViewArray)}
                 end
               end
 
@@ -297,7 +296,7 @@ module Querious
       private def evaluate_to_batch(
         ctx : Evaluator::RangeEvalContext,
         context : TaskContext,
-      ) : Columnar::RecordBatch?
+      ) : Arrow::RecordBatch?
         timestamps = [] of Int64
         labels_list = [] of String
         values = [] of Float64
@@ -322,12 +321,12 @@ module Querious
         return nil if timestamps.empty?
 
         pool = context.memory_pool
-        cols = Array(Columnar::ColumnArray).new(3)
+        cols = Array(Arrow::ColumnArray).new(3)
         begin
-          cols << Columnar::Int64Array.from_values(timestamps, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(labels_list, pool: pool)
-          cols << Columnar::Float64Array.from_values(values, pool: pool)
-          Columnar::RecordBatch.new(PROMQL_SCHEMA, cols)
+          cols << Arrow::Int64Array.from_values(timestamps, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(labels_list, pool: pool)
+          cols << Arrow::Float64Array.from_values(values, pool: pool)
+          Arrow::RecordBatch.new(PROMQL_SCHEMA, cols)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -358,11 +357,11 @@ module Querious
       end
 
       private class PromEvalStream < RecordBatchStream
-        getter schema : Columnar::Schema
-        @batch : Columnar::RecordBatch?
+        getter schema : Arrow::Schema
+        @batch : Arrow::RecordBatch?
         @state = 0
 
-        def initialize(@schema : Columnar::Schema, @batch : Columnar::RecordBatch?)
+        def initialize(@schema : Arrow::Schema, @batch : Arrow::RecordBatch?)
         end
 
         def next_message : StreamMessage
@@ -403,7 +402,7 @@ module Querious
     # - `plan.explain`
     # - `session.optimize(plan)` (predicate pushdown, projection pushdown, constant folding)
     # - `session.create_physical_plan(plan)`
-    # - `session.collect(plan)` returning standard `Array(Columnar::RecordBatch)`
+    # - `session.collect(plan)` returning standard `Array(Arrow::RecordBatch)`
     class LogicalPlanner
       PUSHABLE_AGG_MAP = {
         "sum"   => ::Querious::AggregateFunc::Sum,
@@ -518,7 +517,7 @@ module Querious
                 [
                   ::Querious::ColumnExpr.new("timestamp").as(::Querious::LogicalExpr),
                   ::Querious::ColumnExpr.new("labels").as(::Querious::LogicalExpr),
-                  ::Querious::CastExpr.new(::Querious::ColumnExpr.new("value"), Columnar::DataType.float64).alias("value").as(::Querious::LogicalExpr),
+                  ::Querious::CastExpr.new(::Querious::ColumnExpr.new("value"), Arrow::DataType.float64).alias("value").as(::Querious::LogicalExpr),
                 ],
               )
             end
@@ -772,10 +771,10 @@ module Querious
         {projected, binding}
       end
 
-      private def make_timestamp_literal(dt : Columnar::DataType, value : Int64) : ::Querious::LiteralExpr
+      private def make_timestamp_literal(dt : Arrow::DataType, value : Int64) : ::Querious::LiteralExpr
         if dt.kind.timestamp?
           ::Querious::LiteralExpr.new(
-            ::Querious::ScalarValue.timestamp(value, dt.time_unit || Columnar::TimeUnit::Nanosecond, dt.timezone)
+            ::Querious::ScalarValue.timestamp(value, dt.time_unit || Arrow::TimeUnit::Nanosecond, dt.timezone)
           )
         else
           ::Querious::LiteralExpr.new(::Querious::ScalarValue.from(value))

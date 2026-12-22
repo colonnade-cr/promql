@@ -1,51 +1,51 @@
 require "./spec_helper"
 
-private OTEL_METRICS_SCHEMA = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("time_unix_nano", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
-  Querious::Columnar::Field.new("attributes_json", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+private OTEL_METRICS_SCHEMA = Arrow::Schema.new([
+  Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
+  Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
 ])
 
-private CUSTOM_METRICS_SCHEMA = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("ts_ms", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("sensor", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("reading", Querious::Columnar::DataType.float64, nullable: false),
-  Querious::Columnar::Field.new("tags", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("org_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+private CUSTOM_METRICS_SCHEMA = Arrow::Schema.new([
+  Arrow::Field.new("ts_ms", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("sensor", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("reading", Arrow::DataType.float64, nullable: false),
+  Arrow::Field.new("tags", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("org_id", Arrow::DataType.utf8_view, nullable: false),
 ])
 
 private def build_otel_metrics_batch(
   rows : Array({Int64, String, String, Float64, String, String}),
-  pool : Querious::Columnar::MemoryPool,
-) : Querious::Columnar::RecordBatch
+  pool : Arrow::MemoryPool,
+) : Arrow::RecordBatch
   cols = [
-    Querious::Columnar::Int64Array.from_values(rows.map(&.[0]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[2]), pool: pool),
-    Querious::Columnar::Float64Array.from_values(rows.map(&.[3]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[4]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[5]), pool: pool),
-  ] of Querious::Columnar::ColumnArray
-  Querious::Columnar::RecordBatch.new(OTEL_METRICS_SCHEMA, cols)
+    Arrow::Int64Array.from_values(rows.map(&.[0]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[2]), pool: pool),
+    Arrow::Float64Array.from_values(rows.map(&.[3]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[4]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[5]), pool: pool),
+  ] of Arrow::ColumnArray
+  Arrow::RecordBatch.new(OTEL_METRICS_SCHEMA, cols)
 end
 
 private def build_custom_metrics_batch(
   rows : Array({Int64, String, Float64, String, String, String}),
-  pool : Querious::Columnar::MemoryPool,
-) : Querious::Columnar::RecordBatch
+  pool : Arrow::MemoryPool,
+) : Arrow::RecordBatch
   cols = [
-    Querious::Columnar::Int64Array.from_values(rows.map(&.[0]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool),
-    Querious::Columnar::Float64Array.from_values(rows.map(&.[2]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[3]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[4]), pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(rows.map(&.[5]), pool: pool),
-  ] of Querious::Columnar::ColumnArray
-  Querious::Columnar::RecordBatch.new(CUSTOM_METRICS_SCHEMA, cols)
+    Arrow::Int64Array.from_values(rows.map(&.[0]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[1]), pool: pool),
+    Arrow::Float64Array.from_values(rows.map(&.[2]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[3]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[4]), pool: pool),
+    Arrow::Utf8ViewArray.from_values(rows.map(&.[5]), pool: pool),
+  ] of Arrow::ColumnArray
+  Arrow::RecordBatch.new(CUSTOM_METRICS_SCHEMA, cols)
 end
 
 private def collect_prom_rows(
@@ -56,9 +56,9 @@ private def collect_prom_rows(
   out = [] of {Int64, String, Float64}
   begin
     batches.each do |b|
-      ts_col = b["timestamp"].as(Querious::Columnar::Int64Array)
-      lbl_col = b["labels"].as(Querious::Columnar::Utf8ViewArray)
-      val_col = b["value"].as(Querious::Columnar::Float64Array)
+      ts_col = b["timestamp"].as(Arrow::Int64Array)
+      lbl_col = b["labels"].as(Arrow::Utf8ViewArray)
+      val_col = b["value"].as(Arrow::Float64Array)
       if sel = b.selection
         ptr = sel.indices_ptr
         sel.length.times do |k|
@@ -129,6 +129,11 @@ describe Querious::PromQL do
       sub.should be_a(Querious::PromQL::CallExpr)
       sub.as(Querious::PromQL::CallExpr).args[0].should be_a(Querious::PromQL::SubqueryExpr)
 
+      sub_default = Querious::PromQL.parse(%{max_over_time(rate(m[1m])[5m:])})
+      sub_default.should be_a(Querious::PromQL::CallExpr)
+      sub_default_arg = sub_default.as(Querious::PromQL::CallExpr).args[0].as(Querious::PromQL::SubqueryExpr)
+      sub_default_arg.step_ns.should be_nil
+
       # Unary negation / plus & numeric literal folding (matching promql-parser)
       neg_vec = Querious::PromQL::Parser.parse("-http_requests_total")
       neg_vec.should be_a(Querious::PromQL::UnaryExpr)
@@ -195,6 +200,11 @@ describe Querious::PromQL do
           range_res.size.should eq(2)
           range_res.each { |rs| rs.values.size.should eq(2) }
 
+          # Subquery with omitted step ([5m:]) defaults to DEFAULT_SUBQUERY_STEP_NS (60s)
+          sub_res = engine.query_instant(%{max_over_time(http_requests_total{instance="a"}[2m:])}, eval_t, tenant_id: "acme")
+          sub_res.size.should eq(1)
+          sub_res[0].value.should be_close(220.0, 1e-6)
+
           # Unary negation drops __name__ and negates sample values
           neg_res = engine.query_instant(%(-http_requests_total{instance="a"}), eval_t, tenant_id: "acme")
           neg_res.size.should eq(1)
@@ -253,7 +263,7 @@ describe Querious::PromQL do
             attributes_column: "tags",
             tenant_id_column: "org_id",
             label_columns: ["region"],
-            timestamp_unit: Querious::Columnar::TimeUnit::Millisecond,
+            timestamp_unit: Arrow::TimeUnit::Millisecond,
           )
           engine = Querious::PromQL::Engine.new(session, table_schema: schema)
           eval_t = (base_s + 60_i64).to_f64
@@ -436,7 +446,7 @@ describe Querious::PromQL do
             attributes_column: "tags",
             tenant_id_column: "org_id",
             label_columns: ["region"],
-            timestamp_unit: Querious::Columnar::TimeUnit::Millisecond,
+            timestamp_unit: Arrow::TimeUnit::Millisecond,
           )
           planner = Querious::PromQL::LogicalPlanner.new(session, table_schema: schema)
           plan = planner.plan(%{sum by (region) (disk_iops{region="us-west"})}, (base_s + 60_i64).to_f64, tenant_id: "t1")

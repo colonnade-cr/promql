@@ -97,7 +97,7 @@ end
 json_mode = ARGV.includes?("--json")
 results = [] of BenchResult
 sink = 0_i64
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 
 # 1. PromQL parser throughput (10k complex queries)
 queries = [
@@ -117,13 +117,13 @@ results << run_bench("promql_parse_4k_queries", 4_000_i64, "queries/s", warmup: 
 end
 
 # Build 10k datapoints (50 series x 200 timestamps)
-metrics_schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("time_unix_nano", Querious::Columnar::DataType.int64, nullable: false),
-  Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
-  Querious::Columnar::Field.new("attributes_json", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+metrics_schema = Arrow::Schema.new([
+  Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+  Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
+  Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
 ])
 
 base_ns = 1_700_000_000_000_000_000_i64
@@ -150,16 +150,16 @@ tid_arr = Array(String).new(10_000)
 end
 
 session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-batch = Querious::Columnar::RecordBatch.new(
+batch = Arrow::RecordBatch.new(
   metrics_schema,
   [
-    Querious::Columnar::Int64Array.from_values(ts_arr, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(svc_arr, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(name_arr, pool: pool),
-    Querious::Columnar::Float64Array.from_values(val_arr, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(attr_arr, pool: pool),
-    Querious::Columnar::Utf8ViewArray.from_values(tid_arr, pool: pool),
-  ] of Querious::Columnar::ColumnArray,
+    Arrow::Int64Array.from_values(ts_arr, pool: pool),
+    Arrow::Utf8ViewArray.from_values(svc_arr, pool: pool),
+    Arrow::Utf8ViewArray.from_values(name_arr, pool: pool),
+    Arrow::Float64Array.from_values(val_arr, pool: pool),
+    Arrow::Utf8ViewArray.from_values(attr_arr, pool: pool),
+    Arrow::Utf8ViewArray.from_values(tid_arr, pool: pool),
+  ] of Arrow::ColumnArray,
 )
 tbl = session.register_batches("otel_metrics", metrics_schema, [batch])
 

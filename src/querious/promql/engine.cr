@@ -2,7 +2,6 @@ require "json"
 require "querious-engine"
 require "querious-functions"
 require "./ast"
-require "./parser"
 
 module Querious
   module PromQL
@@ -322,9 +321,10 @@ module Querious
           eff_start, eff_end = resolve_window_bounds(
             cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, expr.offset_ns, expr.at_modifier
           )
+          sub_step_ns = expr.step_ns || DEFAULT_SUBQUERY_STEP_NS
           collect_selectors(
             expr.expr,
-            eff_start - expr.range_ns - expr.step_ns,
+            eff_start - expr.range_ns - sub_step_ns,
             eff_end,
             query_start_ns,
             query_end_ns,
@@ -466,33 +466,33 @@ module Querious
         lbls
       end
 
-      def read_numeric_value(col : Columnar::ColumnArray, row : Int32) : Float64
+      def read_numeric_value(col : Arrow::ColumnArray, row : Int32) : Float64
         case col
-        when Columnar::Float64Array then col.raw_value(row)
-        when Columnar::Float32Array then col.raw_value(row).to_f64
-        when Columnar::Int64Array   then col.raw_value(row).to_f64
-        when Columnar::Int32Array   then col.raw_value(row).to_f64
-        when Columnar::Int16Array   then col.raw_value(row).to_f64
-        when Columnar::Int8Array    then col.raw_value(row).to_f64
-        when Columnar::UInt64Array  then col.raw_value(row).to_f64
-        when Columnar::UInt32Array  then col.raw_value(row).to_f64
+        when Arrow::Float64Array then col.raw_value(row)
+        when Arrow::Float32Array then col.raw_value(row).to_f64
+        when Arrow::Int64Array   then col.raw_value(row).to_f64
+        when Arrow::Int32Array   then col.raw_value(row).to_f64
+        when Arrow::Int16Array   then col.raw_value(row).to_f64
+        when Arrow::Int8Array    then col.raw_value(row).to_f64
+        when Arrow::UInt64Array  then col.raw_value(row).to_f64
+        when Arrow::UInt32Array  then col.raw_value(row).to_f64
         else
           raise Querious::Error.new("Unsupported metric value column type: #{col.data_type}")
         end
       end
 
-      def read_timestamp_ns(col : Columnar::ColumnArray, row : Int32, table_schema : MetricTableSchema) : Int64
+      def read_timestamp_ns(col : Arrow::ColumnArray, row : Int32, table_schema : MetricTableSchema) : Int64
         raw = case col
-              when Columnar::Int64Array  then col.raw_value(row)
-              when Columnar::Int32Array  then col.raw_value(row).to_i64
-              when Columnar::UInt64Array then col.raw_value(row).to_i64
+              when Arrow::Int64Array  then col.raw_value(row)
+              when Arrow::Int32Array  then col.raw_value(row).to_i64
+              when Arrow::UInt64Array then col.raw_value(row).to_i64
               else
                 raise Querious::Error.new("Unsupported metric timestamp column type: #{col.data_type}")
               end
         table_schema.table_ts_to_ns(raw)
       end
 
-      def each_logical_row(batch : Columnar::RecordBatch, & : Int32 ->) : Nil
+      def each_logical_row(batch : Arrow::RecordBatch, & : Int32 ->) : Nil
         if sel = batch.selection
           sel_ptr = sel.indices_ptr
           sel.length.times { |k| yield sel_ptr[k].to_i32 }
@@ -547,7 +547,7 @@ module Querious
         ctx : RangeEvalContext,
       ) : {Array(CachedSeries), Int64}
         eff_eval_ns = apply_time_modifiers(eval_ns, sub.offset_ns, sub.at_modifier, ctx)
-        step_ns = sub.step_ns
+        step_ns = sub.step_ns || DEFAULT_SUBQUERY_STEP_NS
         num_steps = sub.range_ns // step_ns
         first_ns = eff_eval_ns - num_steps * step_ns
 
@@ -2064,12 +2064,12 @@ module Querious
         LibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), len.to_u64) == 0
       end
 
-      private def ts_unit_multiplier(unit : Columnar::TimeUnit) : Int64
+      private def ts_unit_multiplier(unit : Arrow::TimeUnit) : Int64
         case unit
-        when Columnar::TimeUnit::Second      then 1_000_000_000_i64
-        when Columnar::TimeUnit::Millisecond then 1_000_000_i64
-        when Columnar::TimeUnit::Microsecond then 1_000_i64
-        else                                      1_i64
+        when Arrow::TimeUnit::Second      then 1_000_000_000_i64
+        when Arrow::TimeUnit::Millisecond then 1_000_000_i64
+        when Arrow::TimeUnit::Microsecond then 1_000_i64
+        else                                   1_i64
         end
       end
 
@@ -2123,7 +2123,7 @@ module Querious
         end
       end
 
-      private def lookup_table_schema(table_name : String) : Columnar::Schema?
+      private def lookup_table_schema(table_name : String) : Arrow::Schema?
         lookup_table_provider(table_name).try(&.schema)
       end
 
@@ -2144,11 +2144,11 @@ module Querious
         list
       end
 
-      private def read_series_id(col : Columnar::ColumnArray, row : Int32) : UInt64
+      private def read_series_id(col : Arrow::ColumnArray, row : Int32) : UInt64
         case col
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           col.raw_value(row)
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           col.raw_value(row).to_u64!
         else
           raise Querious::Error.new("Unsupported series_id column type: #{col.class}")
@@ -2190,12 +2190,12 @@ module Querious
         end
       end
 
-      private def schema_has_col?(schema : Columnar::Schema?, name : String) : Bool
+      private def schema_has_col?(schema : Arrow::Schema?, name : String) : Bool
         return false unless schema
         !schema.index_of?(name).nil?
       end
 
-      private def schema_field(schema : Columnar::Schema?, name : String) : Columnar::Field?
+      private def schema_field(schema : Arrow::Schema?, name : String) : Arrow::Field?
         return nil unless schema
         if idx = schema.index_of?(name)
           schema[idx]
@@ -2388,7 +2388,7 @@ module Querious
 
       private def scan_memory_table_cached_series(
         table : MemoryTable,
-        m_schema : Columnar::Schema,
+        m_schema : Arrow::Schema,
         resolved : MetricTableSchema,
         selector : VectorSelector,
         start_ts : Int64,
@@ -2460,7 +2460,7 @@ module Querious
       end
 
       private def consume_metrics_batch(
-        batch : Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         resolved : MetricTableSchema,
         selector : VectorSelector,
         ts_col_name : String,
@@ -2489,20 +2489,20 @@ module Querious
         ts_col = batch[ts_col_name]
         val_col = batch[val_col_name]
         sid_col = sid_col_name ? batch[sid_col_name] : nil
-        svc_col = svc_col_name ? batch[svc_col_name].as(Columnar::Utf8ViewArray) : nil
-        name_col = name_col_name ? batch[name_col_name].as(Columnar::Utf8ViewArray) : nil
-        attrs_col = attrs_col_name ? batch[attrs_col_name].as(Columnar::Utf8ViewArray) : nil
-        tenant_col = tenant_col_name ? batch[tenant_col_name].as(Columnar::Utf8ViewArray) : nil
-        extra_cols = extra_label_cols.empty? ? nil : extra_label_cols.map { |lc| {lc, batch[lc].as(Columnar::Utf8ViewArray)} }
-        eq_col_filters = direct_eq_filters ? direct_eq_filters.map { |(cname, cbytes)| {batch[cname].as(Columnar::Utf8ViewArray), cbytes} } : nil
+        svc_col = svc_col_name ? batch[svc_col_name].as(Arrow::Utf8ViewArray) : nil
+        name_col = name_col_name ? batch[name_col_name].as(Arrow::Utf8ViewArray) : nil
+        attrs_col = attrs_col_name ? batch[attrs_col_name].as(Arrow::Utf8ViewArray) : nil
+        tenant_col = tenant_col_name ? batch[tenant_col_name].as(Arrow::Utf8ViewArray) : nil
+        extra_cols = extra_label_cols.empty? ? nil : extra_label_cols.map { |lc| {lc, batch[lc].as(Arrow::Utf8ViewArray)} }
+        eq_col_filters = direct_eq_filters ? direct_eq_filters.map { |(cname, cbytes)| {batch[cname].as(Arrow::Utf8ViewArray), cbytes} } : nil
 
         store = @series_store
         ts_mult = ts_unit_multiplier(resolved.timestamp_unit)
 
         # Ultra-fast specialized tight loop: Int64 timestamps, Float64 values,
         # no selection vector, no nulls on ts/val, no series_id, no extra label columns.
-        if ts_col.is_a?(Columnar::Int64Array) &&
-           val_col.is_a?(Columnar::Float64Array) &&
+        if ts_col.is_a?(Arrow::Int64Array) &&
+           val_col.is_a?(Arrow::Float64Array) &&
            batch.selection.nil? &&
            ts_col.null_count == 0 &&
            val_col.null_count == 0 &&
@@ -2642,10 +2642,10 @@ module Querious
 
           ts_ns = if filter_ts
                     raw_t = case ts_col
-                            when Columnar::Int64Array  then ts_col.raw_value(r)
-                            when Columnar::Int32Array  then ts_col.raw_value(r).to_i64
-                            when Columnar::UInt64Array then ts_col.raw_value(r).to_i64
-                            else                            raise Querious::Error.new("Unsupported metric timestamp column type: #{ts_col.data_type}")
+                            when Arrow::Int64Array  then ts_col.raw_value(r)
+                            when Arrow::Int32Array  then ts_col.raw_value(r).to_i64
+                            when Arrow::UInt64Array then ts_col.raw_value(r).to_i64
+                            else                         raise Querious::Error.new("Unsupported metric timestamp column type: #{ts_col.data_type}")
                             end
                     next if raw_t < start_ts || raw_t > end_ts
                     raw_t &* ts_mult
@@ -2842,10 +2842,10 @@ module Querious
           stream.each_batch do |batch|
             begin
               sid_col = batch["series_id"]
-              ts_col = batch["time_unix_nano"].as(Columnar::Int64Array)
-              name_col = batch["metric_name"].as(Columnar::Utf8ViewArray)
-              val_col = batch["value"].as(Columnar::Float64Array)
-              attrs_col = batch[s_attrs_col].as(Columnar::Utf8ViewArray)
+              ts_col = batch["time_unix_nano"].as(Arrow::Int64Array)
+              name_col = batch["metric_name"].as(Arrow::Utf8ViewArray)
+              val_col = batch["value"].as(Arrow::Float64Array)
+              attrs_col = batch[s_attrs_col].as(Arrow::Utf8ViewArray)
 
               Evaluator.each_logical_row(batch) do |r|
                 sid = read_series_id(sid_col, r)
@@ -2904,8 +2904,8 @@ module Querious
           begin
             stream.each_batch do |batch|
               begin
-                name_col = batch["metric_name"].as(Columnar::Utf8ViewArray)
-                attrs_col = batch[s_attrs_col].as(Columnar::Utf8ViewArray)
+                name_col = batch["metric_name"].as(Arrow::Utf8ViewArray)
+                attrs_col = batch[s_attrs_col].as(Arrow::Utf8ViewArray)
                 Evaluator.each_logical_row(batch) do |r|
                   lbls = Evaluator.build_row_labels(
                     String.new(name_col.raw_bytes(r)),
@@ -2956,10 +2956,10 @@ module Querious
         begin
           stream.each_batch do |batch|
             begin
-              name_col = batch[name_col_name].as(Columnar::Utf8ViewArray)
-              svc_col = has_svc ? batch[svc_col_sql].as(Columnar::Utf8ViewArray) : nil
-              attrs_col = has_attrs ? batch[attrs_col_sql].as(Columnar::Utf8ViewArray) : nil
-              extra_cols = extra_label_cols.map { |lc| {lc, batch[lc].as(Columnar::Utf8ViewArray)} }
+              name_col = batch[name_col_name].as(Arrow::Utf8ViewArray)
+              svc_col = has_svc ? batch[svc_col_sql].as(Arrow::Utf8ViewArray) : nil
+              attrs_col = has_attrs ? batch[attrs_col_sql].as(Arrow::Utf8ViewArray) : nil
+              extra_cols = extra_label_cols.map { |lc| {lc, batch[lc].as(Arrow::Utf8ViewArray)} }
 
               Evaluator.each_logical_row(batch) do |r|
                 extras = extra_cols.empty? ? nil : begin

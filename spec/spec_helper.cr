@@ -1,8 +1,8 @@
 require "spec"
 require "../src/querious-promql"
 
-def with_checked_pool(& : Querious::Columnar::MemoryPool ->)
-  pool = Querious::Columnar::MemoryPool.new(max_cache_bytes: 0_i64)
+def with_checked_pool(& : Arrow::MemoryPool ->)
+  pool = Arrow::MemoryPool.new(max_cache_bytes: 0_i64)
   begin
     yield pool
   ensure
