@@ -403,6 +403,14 @@ module Querious
     # - `session.optimize(plan)` (predicate pushdown, projection pushdown, constant folding)
     # - `session.create_physical_plan(plan)`
     # - `session.collect(plan)` returning standard `Array(Arrow::RecordBatch)`
+    #
+    # ```
+    # planner = Querious::PromQL::LogicalPlanner.new(session)
+    # plan = planner.plan(%{sum by (service_name) (rate(http_requests_total[5m]))}, eval_time_sec)
+    # puts plan.explain
+    # batches = session.collect(plan)
+    # batches.each(&.release)
+    # ```
     class LogicalPlanner
       PUSHABLE_AGG_MAP = {
         "sum"   => ::Querious::AggregateFunc::Sum,

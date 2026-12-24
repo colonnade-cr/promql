@@ -13,6 +13,16 @@ module Querious
     # - `GET /api/v1/label/:name/values`
     # - `GET|POST /api/v1/series`
     # - `GET /api/v1/metadata`
+    #
+    # ```
+    # engine = Querious::PromQL::Engine.new(session)
+    # prom_api = Querious::PromQL::HttpApiHandler.new(engine)
+    # server = HTTP::Server.new do |ctx|
+    #   unless prom_api.handle?(ctx.request, ctx.response)
+    #     ctx.response.respond_with_status(:not_found)
+    #   end
+    # end
+    # ```
     class HttpApiHandler
       DEFAULT_MAX_BODY_BYTES = 4_i64 * 1024_i64 * 1024_i64
 

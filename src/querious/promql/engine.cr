@@ -1660,6 +1660,12 @@ module Querious
     # `datapoints` + `series`) and applying vectorized sliding-window evaluation
     # in $O(S + T)$ with optional distributed `query_runner` execution and strict
     # `tenant_id` isolation.
+    #
+    # ```
+    # engine = Querious::PromQL::Engine.new(session)
+    # samples = engine.query_instant(%{rate(http_requests_total[5m])}, eval_time_sec)
+    # matrix = engine.query_range("http_requests_total", start_sec, end_sec, 60.0)
+    # ```
     class Engine
       DEFAULT_LOOKBACK_NS = 300_i64 * 1_000_000_000_i64 # 5 minutes
 

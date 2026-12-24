@@ -3,8 +3,20 @@ require "promql"
 require "querious-engine"
 
 module Querious
-  # Pure-Crystal PromQL parser, AST, relational `LogicalPlanner` / `ExecutionPlan`,
-  # vectorized sliding-window evaluator, and Prometheus/Grafana HTTP API handler.
+  # Pure-Crystal PromQL parser, AST (re-exported from `Qard/promql.cr`),
+  # relational `LogicalPlanner` / `ExecutionPlan`, vectorized $O(S + T)$
+  # sliding-window evaluator (`Evaluator` / `Engine`), and Prometheus/Grafana
+  # HTTP API handler (`HttpApiHandler`).
+  #
+  # ```
+  # require "querious-promql"
+  #
+  # ast = Querious::PromQL.parse(%{sum by (service_name) (rate(http_requests_total[5m]))})
+  # planner = Querious::PromQL::LogicalPlanner.new(session)
+  # plan = planner.plan(%{http_requests_total{env="prod"}}, Time.utc.to_unix_f)
+  # batches = session.collect(plan)
+  # batches.each(&.release)
+  # ```
   module PromQL
     DEFAULT_SUBQUERY_STEP_NS = 60_i64 * 1_000_000_000_i64
 
@@ -218,6 +230,7 @@ module Querious
       abstract def promql_has_series_tuple?(tenant_id : String, metric_name : String, service_name : String, attributes_json : String) : Bool
     end
 
+    # Single evaluated PromQL instant vector sample (`labels`, `timestamp_sec`, `value`).
     struct InstantSample
       getter labels : Hash(String, String)
       getter timestamp_sec : Float64
@@ -227,6 +240,7 @@ module Querious
       end
     end
 
+    # Evaluated PromQL range matrix series (`labels` paired with `{timestamp_sec, value}` steps).
     struct RangeSeries
       getter labels : Hash(String, String)
       getter values : Array({Float64, Float64})
