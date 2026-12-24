@@ -16,16 +16,21 @@ module Querious
     # aggregation (`sum`/`avg`/`min`/`max`/`count` with `by`/`without`) has been
     # pushed down into a native Querious `Plan::Aggregate`.
     struct LabelRewrite
+      # Label names retained (`by`) or excluded (`without`) during grouping.
       getter grouping : Array(String)
+      # Returns `true` for `without (...)` grouping, or `false` for `by (...)` grouping.
       getter? without : Bool
 
+      # Creates a `LabelRewrite` for `grouping` labels with `without` mode.
       def initialize(@grouping : Array(String), @without : Bool = false)
       end
 
+      # Applies the `by`/`without` label projection to `labels` and returns the grouped label map.
       def apply(labels : Hash(String, String)) : Hash(String, String)
         Evaluator.group_labels_for(labels, @grouping, @without)
       end
 
+      # Formats this label rewrite as `by(...)` or `without(...)` for plan explanations.
       def to_s(io : IO) : Nil
         io << (@without ? "without(" : "by(") << @grouping.join(", ") << ')'
       end
@@ -34,11 +39,16 @@ module Querious
     # Binds one unique `VectorSelector` in a PromQL AST to a child relational scan
     # plan (`TableScan` + `Filter` + `Projection`) and its resolved `MetricTableSchema`.
     struct SelectorBinding
+      # Canonical cache key identifying `#selector` within `Evaluator`.
       getter selector_key : String
+      # Parsed PromQL vector selector bound to this scan input.
       getter selector : VectorSelector
+      # Resolved metric table column mapping used when scanning input batches.
       getter table_schema : MetricTableSchema
+      # Additional top-level UTF-8 columns promoted into Prometheus labels.
       getter extra_label_cols : Array(String)
 
+      # Creates a `SelectorBinding` linking `selector_key` and `selector` to `table_schema`.
       def initialize(
         @selector_key : String,
         @selector : VectorSelector,
@@ -54,17 +64,33 @@ module Querious
     # Fully compatible with Querious's `LogicalOptimizer` (which optimizes child
     # `Filter`/`Projection`/`TableScan` subtrees), `LogicalPlan#explain`, and
     # `PhysicalPlanner` / `Session#collect`.
+    #
+    # ```
+    # planner = Querious::PromQL::LogicalPlanner.new(session)
+    # plan = session.optimize(planner.plan("rate(http_requests_total[5m])", eval_time_sec))
+    # puts plan.explain
+    # ```
     class PromEvalPlan < ::Querious::LogicalPlan
+      # PromQL AST expression evaluated by this plan node.
       getter expr : Expr
+      # Evaluation window start timestamp in epoch nanoseconds (or instant eval timestamp).
       getter start_ns : Int64
+      # Evaluation window end timestamp in epoch nanoseconds (equals `#start_ns` for instant queries).
       getter end_ns : Int64
+      # Optional range evaluation step in nanoseconds (`nil` for instant queries).
       getter step_ns : Int64?
+      # Instant-vector lookback delta in nanoseconds.
       getter lookback_ns : Int64
+      # Selector metadata matching `#input_plans` positionally.
       getter bindings : Array(SelectorBinding)
+      # Child relational scan subplans feeding each bound `VectorSelector`.
       getter input_plans : Array(::Querious::LogicalPlan)
+      # Optional label projection applied before a pushed-down relational `Plan::Aggregate`.
       getter label_rewrite : LabelRewrite?
+      # Returns `true` when `__name__` should be stripped from emitted sample labels.
       getter? drop_metric_name : Bool
 
+      # Creates a `PromEvalPlan` binding `expr` to `bindings` and `input_plans`.
       def initialize(
         @expr : Expr,
         @start_ns : Int64,
@@ -81,18 +107,22 @@ module Querious
         end
       end
 
+      # Returns `PROMQL_SCHEMA` (`timestamp`, `labels`, `value`).
       def schema : Arrow::Schema
         PROMQL_SCHEMA
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns `#input_plans` so optimizer rules can traverse and rewrite child scans.
       def children : Array(::Querious::LogicalPlan)
         @input_plans
       end
 
+      # Rebuilds this `PromEvalPlan` with rewritten `children` produced by the logical optimizer.
       def with_new_children(children : Array(::Querious::LogicalPlan)) : ::Querious::LogicalPlan
         PromEvalPlan.new(
           @expr,
@@ -107,6 +137,7 @@ module Querious
         )
       end
 
+      # Formats this plan node and its selector scan subplans for `EXPLAIN` output.
       def describe(io : IO, indent : Int32 = 0) : Nil
         mode = @step_ns ? "range(step_ns=#{@step_ns})" : "instant"
         parts = ["PromEval: expr=#{@expr}", "mode=#{mode}"]
@@ -125,17 +156,34 @@ module Querious
     # `ProjectionExec` / `TableScan`), caches sorted per-series arrays in memory,
     # runs the shared O(S + T) vectorized PromQL `Evaluator`, and emits standard
     # off-GC `Arrow::RecordBatch`es allocated from `TaskContext#memory_pool`.
+    #
+    # ```
+    # logical = Querious::PromQL::LogicalPlanner.new(session).plan("up", eval_time_sec)
+    # physical = session.create_physical_plan(logical)
+    # batches = session.collect(logical)
+    # batches.each(&.release)
+    # ```
     class PromEvalExec < ::Querious::ExecutionPlan
+      # PromQL AST expression evaluated by this physical operator.
       getter expr : Expr
+      # Evaluation window start timestamp in epoch nanoseconds (or instant eval timestamp).
       getter start_ns : Int64
+      # Evaluation window end timestamp in epoch nanoseconds.
       getter end_ns : Int64
+      # Optional range evaluation step in nanoseconds (`nil` for instant queries).
       getter step_ns : Int64?
+      # Instant-vector lookback delta in nanoseconds.
       getter lookback_ns : Int64
+      # Selector metadata matching `#input_execs` positionally.
       getter bindings : Array(SelectorBinding)
+      # Child physical scan plans supplying samples for each bound selector.
       getter input_execs : Array(::Querious::ExecutionPlan)
+      # Optional label projection applied before a pushed-down relational aggregate.
       getter label_rewrite : LabelRewrite?
+      # Returns `true` when `__name__` should be removed from emitted sample labels.
       getter? drop_metric_name : Bool
 
+      # Creates a physical `PromEvalExec` operator over `bindings` and `input_execs`.
       def initialize(
         @expr : Expr,
         @start_ns : Int64,
@@ -149,22 +197,27 @@ module Querious
       )
       end
 
+      # Returns `PROMQL_SCHEMA` (`timestamp`, `labels`, `value`).
       def schema : Arrow::Schema
         PROMQL_SCHEMA
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns `#input_execs` representing each bound selector scan subtree.
       def children : Array(::Querious::ExecutionPlan)
         @input_execs
       end
 
+      # Requires every child selector scan to be coalesced to a single partition.
       def required_input_distribution : Array(Distribution)
         Array(Distribution).new(@input_execs.size, Distribution::SinglePartition.new.as(Distribution))
       end
 
+      # Rebuilds this `PromEvalExec` with rewritten child physical plans.
       def with_new_children(children : Array(::Querious::ExecutionPlan)) : ::Querious::ExecutionPlan
         PromEvalExec.new(
           @expr,
@@ -179,6 +232,8 @@ module Querious
         )
       end
 
+      # Executes all child selector scans for `partition` (must be `0`), evaluates
+      # `#expr`, and returns a `RecordBatchStream` yielding `PROMQL_SCHEMA` batches.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("PromEvalExec only supports partition 0, got #{partition}") unless partition == 0
 
@@ -195,6 +250,7 @@ module Querious
         PromEvalStream.new(PROMQL_SCHEMA, batch)
       end
 
+      # Formats this physical operator and its child scan operators for `EXPLAIN` output.
       def describe(io : IO, indent : Int32 = 0) : Nil
         mode = @step_ns ? "range(step_ns=#{@step_ns})" : "instant"
         parts = ["PromEvalExec: expr=#{@expr}", "mode=#{mode}"]
@@ -412,6 +468,7 @@ module Querious
     # batches.each(&.release)
     # ```
     class LogicalPlanner
+      # :nodoc:
       PUSHABLE_AGG_MAP = {
         "sum"   => ::Querious::AggregateFunc::Sum,
         "avg"   => ::Querious::AggregateFunc::Avg,
@@ -420,6 +477,7 @@ module Querious
         "count" => ::Querious::AggregateFunc::Count,
       }
 
+      # :nodoc:
       SCALAR_CMP_MAP = {
         "==" => ::Querious::BinaryOp::Eq,
         "!=" => ::Querious::BinaryOp::Neq,
@@ -429,6 +487,7 @@ module Querious
         ">=" => ::Querious::BinaryOp::Gte,
       }
 
+      # :nodoc:
       SCALAR_ARITH_MAP = {
         "+" => ::Querious::BinaryOp::Add,
         "-" => ::Querious::BinaryOp::Sub,
@@ -436,10 +495,18 @@ module Querious
         "/" => ::Querious::BinaryOp::Div,
       }
 
+      # Querious session used to resolve registered metric tables.
       getter session : Session
+      # Metric table column mapping used when building selector scan plans.
       getter table_schema : MetricTableSchema
+      # Instant-vector lookback delta in nanoseconds.
       getter lookback_ns : Int64
 
+      # Creates a `LogicalPlanner` targeting `metrics_table` (or a custom `table_schema`) in `session`.
+      #
+      # ```
+      # planner = Querious::PromQL::LogicalPlanner.new(session, metrics_table: "otel_metrics")
+      # ```
       def initialize(
         @session : Session,
         metrics_table : String = "otel_metrics",
@@ -471,6 +538,15 @@ module Querious
 
       # Compiles a PromQL range query string over `[start_sec, end_sec]` with
       # `step_sec` into a `Querious::LogicalPlan`.
+      #
+      # ```
+      # plan = planner.plan_range(
+      #   "avg_over_time(cpu_usage[5m])",
+      #   start_sec: 1_700_000_000.0,
+      #   end_sec: 1_700_003_600.0,
+      #   step_sec: 60.0,
+      # )
+      # ```
       def plan_range(
         promql : String,
         start_sec : Float64,
@@ -803,6 +879,8 @@ module Querious
   # into `PromQL::PromEvalExec` operators while delegating all standard relational
   # plans to the built-in planner.
   class PhysicalPlanner
+    # Compiles `PromQL::PromEvalPlan` logical nodes into `PromQL::PromEvalExec`
+    # physical operators and delegates all other plan nodes to the default planner.
     def create_physical_plan(
       plan : LogicalPlan,
       runtime_env : RuntimeEnv? = nil,

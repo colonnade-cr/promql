@@ -18,60 +18,117 @@ module Querious
   # batches.each(&.release)
   # ```
   module PromQL
+    # Default subquery evaluation step in nanoseconds (60 seconds) when omitted in a PromQL subquery.
     DEFAULT_SUBQUERY_STEP_NS = 60_i64 * 1_000_000_000_i64
 
+    # Alias for `::PromQL::ParseError`, raised when a PromQL expression cannot be parsed or validated.
     alias ParseError = ::PromQL::ParseError
+    # Alias for `::PromQL::MatchOp`, representing label matcher operators (`=`, `!=`, `=~`, `!~`).
     alias MatchOp = ::PromQL::MatchOp
+    # Alias for `::PromQL::Matcher`, representing a single label matcher predicate on a selector.
     alias Matcher = ::PromQL::Matcher
+    # Alias for `::PromQL::AtModifierKind`, distinguishing `@ <timestamp>`, `@ start()`, and `@ end()`.
     alias AtModifierKind = ::PromQL::AtModifierKind
+    # Alias for `::PromQL::AtModifier`, representing a PromQL `@` evaluation timestamp modifier.
     alias AtModifier = ::PromQL::AtModifier
+    # Alias for `::PromQL::VectorMatchCardinality`, representing 1:1, many:1, or 1:many binary vector matching.
     alias VectorMatchCardinality = ::PromQL::VectorMatchCardinality
+    # Alias for `::PromQL::VectorMatching`, holding `on`/`ignoring`, `group_left`/`group_right`, and `bool` modifiers.
     alias VectorMatching = ::PromQL::VectorMatching
+    # Alias for `::PromQL::Expr`, the base AST node type for all PromQL expressions.
     alias Expr = ::PromQL::Expr
+    # Alias for `::PromQL::NumberLit`, representing a floating-point scalar literal AST node.
     alias NumberLit = ::PromQL::NumberLit
+    # Alias for `::PromQL::StringLit`, representing a string literal AST node.
     alias StringLit = ::PromQL::StringLit
+    # Alias for `::PromQL::UnaryExpr`, representing a unary `+` or `-` AST node.
     alias UnaryExpr = ::PromQL::UnaryExpr
+    # Alias for `::PromQL::VectorSelector`, representing an instant vector selector AST node.
     alias VectorSelector = ::PromQL::VectorSelector
+    # Alias for `::PromQL::MatrixSelector`, representing a range vector selector (`metric[5m]`) AST node.
     alias MatrixSelector = ::PromQL::MatrixSelector
+    # Alias for `::PromQL::SubqueryExpr`, representing a subquery expression (`expr[range:step]`) AST node.
     alias SubqueryExpr = ::PromQL::SubqueryExpr
+    # Alias for `::PromQL::CallExpr`, representing a PromQL function call AST node.
     alias CallExpr = ::PromQL::CallExpr
+    # Alias for `::PromQL::AggregateExpr`, representing an aggregation operator (`sum`, `avg`, `topk`, etc.) AST node.
     alias AggregateExpr = ::PromQL::AggregateExpr
+    # Alias for `::PromQL::BinaryExpr`, representing a binary arithmetic, comparison, or set operator AST node.
     alias BinaryExpr = ::PromQL::BinaryExpr
+    # Alias for `::PromQL::Parser`, the recursive-descent PromQL parser.
     alias Parser = ::PromQL::Parser
 
     # Raised when an HTTP request body exceeds configured safety limits.
     class PayloadTooLargeError < Querious::Error
+      # Configured maximum allowed request body size in bytes.
       getter limit_bytes : Int64
 
+      # Creates a `PayloadTooLargeError` with `message` and the exceeded `limit_bytes`.
       def initialize(message : String, @limit_bytes : Int64)
         super(message)
       end
     end
 
     # Metric family metadata returned by `/api/v1/metadata`.
+    #
+    # ```
+    # meta = Querious::PromQL::MetricMeta.new(
+    #   metric_type: "counter",
+    #   help: "Total HTTP requests processed",
+    #   unit: "requests",
+    # )
+    # ```
     struct MetricMeta
+      # Prometheus metric type string (e.g., `"gauge"`, `"counter"`, `"histogram"`).
       getter metric_type : String
+      # Human-readable metric description.
       getter help : String
+      # Optional metric unit string (e.g., `"seconds"`, `"bytes"`).
       getter unit : String
 
+      # Creates a `MetricMeta` entry with optional `metric_type`, `help`, and `unit`.
       def initialize(@metric_type : String = "gauge", @help : String = "", @unit : String = "")
       end
     end
 
     # Configurable metric table schema mapping PromQL concepts onto any Querious
     # table (OTel `otel_metrics`, generic `metrics`, or custom metric tables).
+    #
+    # ```
+    # schema = Querious::PromQL::MetricTableSchema.new(
+    #   table_name: "metrics",
+    #   metric_name_column: "metric_name",
+    #   timestamp_column: "ts",
+    #   value_column: "val",
+    #   attributes_column: "labels_json",
+    #   label_columns: ["region", "env"],
+    #   timestamp_unit: Arrow::TimeUnit::Millisecond,
+    # )
+    # engine = Querious::PromQL::Engine.new(session, table_schema: schema)
+    # ```
     struct MetricTableSchema
+      # Registered table name (optionally schema/catalog qualified) queried for metric samples.
       getter table_name : String
+      # Column storing the Prometheus metric name (`__name__`).
       getter metric_name_column : String
+      # Column storing sample timestamps in `#timestamp_unit`.
       getter timestamp_column : String
+      # Numeric column storing sample values.
       getter value_column : String
+      # Optional JSON string column storing dynamic key-value label attributes.
       getter attributes_column : String?
+      # Optional column storing multi-tenant isolation identifiers.
       getter tenant_id_column : String?
+      # Optional dedicated column promoted directly as the `service_name` label.
       getter service_name_column : String?
+      # Optional column storing precomputed 64-bit series identifiers for inverted index acceleration.
       getter series_id_column : String?
+      # Additional top-level UTF-8 columns exposed as Prometheus labels.
       getter label_columns : Array(String)
+      # Time resolution of values stored in `#timestamp_column`.
       getter timestamp_unit : Arrow::TimeUnit
 
+      # Creates a `MetricTableSchema` describing how a Querious table maps to PromQL columns.
       def initialize(
         @table_name : String = "otel_metrics",
         @metric_name_column : String = "metric_name",
@@ -220,41 +277,81 @@ module Querious
 
     # Optional inverted series index interface decoupling PromQL from any
     # specific ingestion store (such as `Querious::Otel::SeriesStore`).
+    #
+    # Implement this module and pass it to `Engine.new(session, series_store: index)`
+    # to accelerate `/api/v1/labels`, `/api/v1/series`, and selector `series_id` pruning.
     module SeriesIndex
+      # Returns sorted distinct label names present in the index, optionally scoped to `tenant_id`.
       abstract def promql_label_names(tenant_id : String? = nil) : Array(String)
+      # Returns sorted distinct values for `label_name`, optionally scoped to `tenant_id`.
       abstract def promql_label_values(label_name : String, tenant_id : String? = nil) : Array(String)
+      # Returns label maps for all indexed series, optionally scoped to `tenant_id`.
       abstract def promql_all_series_labels(tenant_id : String? = nil) : Array(Hash(String, String))
+      # Evaluates `matchers` against the inverted index and returns matching `{series_id, labels}` pairs.
       abstract def promql_match_series(matchers : Array(Matcher), tenant_id : String? = nil) : Array({UInt64, Hash(String, String)})
+      # Returns the total number of indexed series, optionally scoped to `tenant_id`.
       abstract def promql_series_count(tenant_id : String? = nil) : Int64
+      # Looks up the label map for `series_id`, returning `nil` if unknown or outside `tenant_id`.
       abstract def promql_labels_for(series_id : UInt64, tenant_id : String? = nil) : Hash(String, String)?
+      # Returns `true` if a series with the given `(tenant_id, metric_name, service_name, attributes_json)` tuple exists.
       abstract def promql_has_series_tuple?(tenant_id : String, metric_name : String, service_name : String, attributes_json : String) : Bool
     end
 
     # Single evaluated PromQL instant vector sample (`labels`, `timestamp_sec`, `value`).
+    #
+    # ```
+    # sample = Querious::PromQL::InstantSample.new(
+    #   {"__name__" => "up", "job" => "api"},
+    #   1_700_000_000.0,
+    #   1.0,
+    # )
+    # ```
     struct InstantSample
+      # Label key-value pairs identifying this sample's time series.
       getter labels : Hash(String, String)
+      # Evaluation timestamp in Unix seconds.
       getter timestamp_sec : Float64
+      # Evaluated floating-point sample value.
       getter value : Float64
 
+      # Creates an `InstantSample` with `labels`, `timestamp_sec`, and `value`.
       def initialize(@labels : Hash(String, String), @timestamp_sec : Float64, @value : Float64)
       end
     end
 
     # Evaluated PromQL range matrix series (`labels` paired with `{timestamp_sec, value}` steps).
+    #
+    # ```
+    # series = Querious::PromQL::RangeSeries.new(
+    #   {"job" => "api"},
+    #   [{1_700_000_000.0, 12.5}, {1_700_000_060.0, 14.0}],
+    # )
+    # ```
     struct RangeSeries
+      # Label key-value pairs identifying this time series.
       getter labels : Hash(String, String)
+      # Ordered `{timestamp_sec, value}` points evaluated across the range query steps.
       getter values : Array({Float64, Float64})
 
+      # Creates a `RangeSeries` with `labels` and step `values`.
       def initialize(@labels : Hash(String, String), @values : Array({Float64, Float64}))
       end
     end
 
     # Parses a PromQL query string into an `Expr` AST.
+    #
+    # ```
+    # expr = Querious::PromQL.parse(%{rate(http_requests_total{status=~"5.."}[5m])})
+    # ```
     def self.parse(input : String) : Expr
       ::PromQL.parse(input)
     end
 
     # Parses PromQL duration literals such as `5m`, `30s`, `1h30m`, `500ms`.
+    #
+    # ```
+    # ns = Querious::PromQL.parse_duration_ns("5m") # => 300_000_000_000_i64
+    # ```
     def self.parse_duration_ns(raw : String, allow_zero : Bool = false) : Int64
       ::PromQL.parse_duration_ns(raw, allow_zero: allow_zero)
     end

@@ -10,8 +10,7 @@ module Querious
     module Evaluator
       extend self
 
-      # Pre-sorted, lazily prefix-indexed time series cached once per selector scan
-      # for O(S + T) sliding-window evaluation across all range steps.
+      # :nodoc:
       class CachedSeries
         getter labels : Hash(String, String)
         getter timestamps : Array(Int64)
@@ -178,8 +177,7 @@ module Querious
         end
       end
 
-      # Monotonic sliding-window cursor for O(S + T) evaluation of range
-      # functions across monotonically increasing evaluation timestamps.
+      # :nodoc:
       class WindowCursor
         property left : Int32 = 0
         property right : Int32 = 0
@@ -241,8 +239,7 @@ module Querious
         end
       end
 
-      # Pre-fetched selector cache and per-AST-node sliding-window state for
-      # single-scan vectorized `query_range` and `PromEvalExec` evaluation.
+      # :nodoc:
       class RangeEvalContext
         getter selector_data : Hash(String, Array(CachedSeries))
         getter query_start_ns : Int64
@@ -287,6 +284,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       def selector_cache_key(selector : VectorSelector) : String
         String.build do |io|
           io << selector.metric_name << '\0'
@@ -297,6 +295,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       def collect_selectors(
         expr : Expr,
         cur_start_ns : Int64,
@@ -348,6 +347,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       def eval_expr(
         expr : Expr,
         eval_ns : Int64,
@@ -406,6 +406,17 @@ module Querious
         end
       end
 
+      # Computes the grouped label set for `labels` according to PromQL `by`/`without`
+      # semantics, omitting `__name__` when `without` is `true`.
+      #
+      # ```
+      # grouped = Querious::PromQL::Evaluator.group_labels_for(
+      #   {"__name__" => "http_requests_total", "service" => "api", "host" => "a"},
+      #   ["service"],
+      #   without: false,
+      # )
+      # # => {"service" => "api"}
+      # ```
       def group_labels_for(
         labels : Hash(String, String),
         grouping : Array(String),
@@ -427,6 +438,7 @@ module Querious
         grp_lbls
       end
 
+      # Returns `true` when `labels` satisfies `selector`'s metric name and all label matchers.
       def matches_selector?(labels : Hash(String, String), selector : VectorSelector) : Bool
         if !selector.metric_name.empty? && labels["__name__"]? != selector.metric_name
           return false
@@ -434,6 +446,7 @@ module Querious
         selector.matchers.all?(&.matches?(labels))
       end
 
+      # Builds a deterministic NUL-delimited hash key representing `labels`.
       def label_set_key(labels : Hash(String, String)) : String
         return "" if labels.empty?
         String.build do |io|
@@ -443,6 +456,8 @@ module Querious
         end
       end
 
+      # Assembles a Prometheus label map from row columns (`name`, `service_name`,
+      # `attrs_json`, and any `extra_labels`).
       def build_row_labels(
         name : String,
         service_name : String,
@@ -466,6 +481,7 @@ module Querious
         lbls
       end
 
+      # :nodoc:
       def read_numeric_value(col : Arrow::ColumnArray, row : Int32) : Float64
         case col
         when Arrow::Float64Array then col.raw_value(row)
@@ -481,6 +497,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       def read_timestamp_ns(col : Arrow::ColumnArray, row : Int32, table_schema : MetricTableSchema) : Int64
         raw = case col
               when Arrow::Int64Array  then col.raw_value(row)
@@ -492,6 +509,7 @@ module Querious
         table_schema.table_ts_to_ns(raw)
       end
 
+      # :nodoc:
       def each_logical_row(batch : Arrow::RecordBatch, & : Int32 ->) : Nil
         if sel = batch.selection
           sel_ptr = sel.indices_ptr
@@ -531,6 +549,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       def apply_time_modifiers(
         eval_ns : Int64,
         offset_ns : Int64,
@@ -641,6 +660,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       def compute_range_value(
         func : String,
         series : CachedSeries,
@@ -1408,6 +1428,7 @@ module Querious
         end
       end
 
+      # Returns `true` if `expr` always evaluates to a PromQL scalar value.
       def is_scalar_expr?(expr : Expr) : Bool
         case expr
         when NumberLit
@@ -1667,18 +1688,37 @@ module Querious
     # matrix = engine.query_range("http_requests_total", start_sec, end_sec, 60.0)
     # ```
     class Engine
+      # Default instant-vector lookback delta in nanoseconds (5 minutes).
       DEFAULT_LOOKBACK_NS = 300_i64 * 1_000_000_000_i64 # 5 minutes
 
+      # Custom SQL execution callback `(sql, tenant_id, cancellation) -> RecordBatchStream`
+      # used to route selector scans through distributed or tenant-aware query executors.
       alias QueryRunner = Proc(String, String?, CancellationToken, RecordBatchStream)
 
+      # Querious session used to inspect schemas and execute selector SQL queries.
       getter session : Session
+      # Primary metrics table name (from `#table_schema`).
       getter metrics_table : String
+      # Configurable mapping of metric name, timestamp, value, and label columns.
       getter table_schema : MetricTableSchema
+      # Optional inverted `SeriesIndex` used to accelerate metadata queries and `series_id` pruning.
       getter series_store : SeriesIndex?
+      # Optional normalized series dimension table joined with `#metrics_table` on `series_id`.
       getter series_table : String?
+      # Instant-vector lookback delta in nanoseconds.
       getter lookback_ns : Int64
+      # Optional custom SQL `QueryRunner` overriding direct `Session#execute_stream` calls.
       getter query_runner : QueryRunner?
 
+      # Creates a PromQL `Engine` backed by `session` and `metrics_table` (or a custom `table_schema`).
+      #
+      # ```
+      # engine = Querious::PromQL::Engine.new(
+      #   session,
+      #   metrics_table: "otel_metrics",
+      #   lookback_ns: Querious::PromQL::Engine::DEFAULT_LOOKBACK_NS,
+      # )
+      # ```
       def initialize(
         @session : Session,
         metrics_table : String = "otel_metrics",
@@ -1694,6 +1734,13 @@ module Querious
 
       # Evaluates a PromQL instant query at `eval_time_sec` (Unix seconds),
       # optionally scoped to `tenant_id`.
+      #
+      # ```
+      # samples = engine.query_instant(
+      #   %{sum by (service_name) (rate(http_requests_total[5m]))},
+      #   eval_time_sec: Time.utc.to_unix_f,
+      # )
+      # ```
       def query_instant(
         promql : String,
         eval_time_sec : Float64 = Time.utc.to_unix_f,
@@ -1710,6 +1757,15 @@ module Querious
       # Pre-fetches every unique selector in ONE single SQL/query scan over
       # the full required range + lookback + offsets/subqueries and evaluates
       # all timestamps in memory via O(S + T) sliding-window pointers.
+      #
+      # ```
+      # series = engine.query_range(
+      #   "rate(http_requests_total[5m])",
+      #   start_sec: 1_700_000_000.0,
+      #   end_sec: 1_700_003_600.0,
+      #   step_sec: 60.0,
+      # )
+      # ```
       def query_range(
         promql : String,
         start_sec : Float64,
@@ -1982,6 +2038,10 @@ module Querious
 
       # Lists matching series label sets for `/api/v1/series?match[]=...`,
       # using `SeriesIndex` inverted postings when attached (zero `JSON.parse`).
+      #
+      # ```
+      # matched = engine.series([%{http_requests_total{env="prod"}}])
+      # ```
       def series(
         match_selectors : Array(String) = [] of String,
         tenant_id : String? = nil,

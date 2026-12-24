@@ -24,11 +24,21 @@ module Querious
     # end
     # ```
     class HttpApiHandler
+      # Default maximum HTTP POST request body size in bytes (4 MiB).
       DEFAULT_MAX_BODY_BYTES = 4_i64 * 1024_i64 * 1024_i64
 
+      # PromQL execution engine backing all HTTP API endpoints.
       getter engine : Engine
+      # Maximum allowed request body size in bytes for `POST` form parameters.
       getter max_body_bytes : Int64
 
+      # Creates an `HttpApiHandler` delegating requests to `engine` with an optional
+      # `max_body_bytes` cap for `POST` bodies.
+      #
+      # ```
+      # engine = Querious::PromQL::Engine.new(session)
+      # handler = Querious::PromQL::HttpApiHandler.new(engine, max_body_bytes: 1_048_576_i64)
+      # ```
       def initialize(
         @engine : Engine,
         @max_body_bytes : Int64 = DEFAULT_MAX_BODY_BYTES,
@@ -37,6 +47,12 @@ module Querious
 
       # Attempts to handle `req`. Returns `true` if the path matched a
       # Prometheus API endpoint, or `false` otherwise.
+      #
+      # ```
+      # if handler.handle?(ctx.request, ctx.response, tenant_id: "acme")
+      #   return
+      # end
+      # ```
       def handle?(
         req : HTTP::Request,
         res : HTTP::Server::Response,
