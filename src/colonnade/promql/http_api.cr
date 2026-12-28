@@ -4,7 +4,7 @@ require "uri"
 require "./ast"
 require "./engine"
 
-module Querious
+module Colonnade
   module PromQL
     # Reusable Prometheus/Grafana HTTP API handler mounting:
     # - `GET|POST /api/v1/query`
@@ -15,8 +15,8 @@ module Querious
     # - `GET /api/v1/metadata`
     #
     # ```
-    # engine = Querious::PromQL::Engine.new(session)
-    # prom_api = Querious::PromQL::HttpApiHandler.new(engine)
+    # engine = Colonnade::PromQL::Engine.new(session)
+    # prom_api = Colonnade::PromQL::HttpApiHandler.new(engine)
     # server = HTTP::Server.new do |ctx|
     #   unless prom_api.handle?(ctx.request, ctx.response)
     #     ctx.response.respond_with_status(:not_found)
@@ -36,8 +36,8 @@ module Querious
       # `max_body_bytes` cap for `POST` bodies.
       #
       # ```
-      # engine = Querious::PromQL::Engine.new(session)
-      # handler = Querious::PromQL::HttpApiHandler.new(engine, max_body_bytes: 1_048_576_i64)
+      # engine = Colonnade::PromQL::Engine.new(session)
+      # handler = Colonnade::PromQL::HttpApiHandler.new(engine, max_body_bytes: 1_048_576_i64)
       # ```
       def initialize(
         @engine : Engine,
@@ -104,7 +104,7 @@ module Querious
       rescue ex : QueryTimeoutError
         write_error(res, HTTP::Status::UNPROCESSABLE_ENTITY, "timeout", ex.message || "query timed out")
         true
-      rescue ex : Querious::Error
+      rescue ex : Colonnade::Error
         write_error(res, HTTP::Status::UNPROCESSABLE_ENTITY, "execution", ex.message || ex.class.name)
         true
       end

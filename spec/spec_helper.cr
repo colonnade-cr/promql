@@ -1,5 +1,5 @@
 require "spec"
-require "../src/querious-promql"
+require "../src/colonnade-promql"
 
 def with_checked_pool(& : Arrow::MemoryPool ->)
   pool = Arrow::MemoryPool.new(max_cache_bytes: 0_i64)
