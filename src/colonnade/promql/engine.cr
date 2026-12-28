@@ -1,9 +1,9 @@
 require "json"
-require "querious-engine"
-require "querious-functions"
+require "colonnade-engine"
+require "colonnade-functions"
 require "./ast"
 
-module Querious
+module Colonnade
   module PromQL
     # Shared O(S + T) vectorized PromQL AST evaluator used by both `Engine`
     # and the relational `PromEvalExec` physical operator.
@@ -410,7 +410,7 @@ module Querious
       # semantics, omitting `__name__` when `without` is `true`.
       #
       # ```
-      # grouped = Querious::PromQL::Evaluator.group_labels_for(
+      # grouped = Colonnade::PromQL::Evaluator.group_labels_for(
       #   {"__name__" => "http_requests_total", "service" => "api", "host" => "a"},
       #   ["service"],
       #   without: false,
@@ -493,7 +493,7 @@ module Querious
         when Arrow::UInt64Array  then col.raw_value(row).to_f64
         when Arrow::UInt32Array  then col.raw_value(row).to_f64
         else
-          raise Querious::Error.new("Unsupported metric value column type: #{col.data_type}")
+          raise Colonnade::Error.new("Unsupported metric value column type: #{col.data_type}")
         end
       end
 
@@ -504,7 +504,7 @@ module Querious
               when Arrow::Int32Array  then col.raw_value(row).to_i64
               when Arrow::UInt64Array then col.raw_value(row).to_i64
               else
-                raise Querious::Error.new("Unsupported metric timestamp column type: #{col.data_type}")
+                raise Colonnade::Error.new("Unsupported metric timestamp column type: #{col.data_type}")
               end
         table_schema.table_ts_to_ns(raw)
       end
@@ -1548,15 +1548,15 @@ module Querious
           case matching.cardinality
           when VectorMatchCardinality::OneToOne
             if l_list.size > 1 || r_list.size > 1
-              raise Querious::Error.new("found duplicate series for the match group; use group_left or group_right")
+              raise Colonnade::Error.new("found duplicate series for the match group; use group_left or group_right")
             end
           when VectorMatchCardinality::ManyToOne
             if r_list.size > 1
-              raise Querious::Error.new("found duplicate series for the match group on the right-hand side of group_left")
+              raise Colonnade::Error.new("found duplicate series for the match group on the right-hand side of group_left")
             end
           when VectorMatchCardinality::OneToMany
             if l_list.size > 1
-              raise Querious::Error.new("found duplicate series for the match group on the left-hand side of group_right")
+              raise Colonnade::Error.new("found duplicate series for the match group on the left-hand side of group_right")
             end
           end
 
@@ -1683,7 +1683,7 @@ module Querious
     # `tenant_id` isolation.
     #
     # ```
-    # engine = Querious::PromQL::Engine.new(session)
+    # engine = Colonnade::PromQL::Engine.new(session)
     # samples = engine.query_instant(%{rate(http_requests_total[5m])}, eval_time_sec)
     # matrix = engine.query_range("http_requests_total", start_sec, end_sec, 60.0)
     # ```
@@ -1695,7 +1695,7 @@ module Querious
       # used to route selector scans through distributed or tenant-aware query executors.
       alias QueryRunner = Proc(String, String?, CancellationToken, RecordBatchStream)
 
-      # Querious session used to inspect schemas and execute selector SQL queries.
+      # Colonnade session used to inspect schemas and execute selector SQL queries.
       getter session : Session
       # Primary metrics table name (from `#table_schema`).
       getter metrics_table : String
@@ -1713,10 +1713,10 @@ module Querious
       # Creates a PromQL `Engine` backed by `session` and `metrics_table` (or a custom `table_schema`).
       #
       # ```
-      # engine = Querious::PromQL::Engine.new(
+      # engine = Colonnade::PromQL::Engine.new(
       #   session,
       #   metrics_table: "otel_metrics",
-      #   lookback_ns: Querious::PromQL::Engine::DEFAULT_LOOKBACK_NS,
+      #   lookback_ns: Colonnade::PromQL::Engine::DEFAULT_LOOKBACK_NS,
       # )
       # ```
       def initialize(
@@ -2217,7 +2217,7 @@ module Querious
         when Arrow::Int64Array
           col.raw_value(row).to_u64!
         else
-          raise Querious::Error.new("Unsupported series_id column type: #{col.class}")
+          raise Colonnade::Error.new("Unsupported series_id column type: #{col.class}")
         end
       end
 
@@ -2711,7 +2711,7 @@ module Querious
                             when Arrow::Int64Array  then ts_col.raw_value(r)
                             when Arrow::Int32Array  then ts_col.raw_value(r).to_i64
                             when Arrow::UInt64Array then ts_col.raw_value(r).to_i64
-                            else                         raise Querious::Error.new("Unsupported metric timestamp column type: #{ts_col.data_type}")
+                            else                         raise Colonnade::Error.new("Unsupported metric timestamp column type: #{ts_col.data_type}")
                             end
                     next if raw_t < start_ts || raw_t > end_ts
                     raw_t &* ts_mult

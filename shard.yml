@@ -1,4 +1,4 @@
-name: querious-promql
+name: colonnade-promql
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Pure-Crystal PromQL parser, logical/physical query planner, vectorized evaluator,
-  and Prometheus/Grafana HTTP API handler for Querious.
+  and Prometheus/Grafana HTTP API handler for Colonnade.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -15,9 +15,9 @@ dependencies:
   promql:
     github: Qard/promql.cr
     branch: main
-  querious-engine:
-    github: querious-cr/engine
+  colonnade-engine:
+    github: colonnade-cr/engine
     branch: main
-  querious-functions:
-    github: querious-cr/functions
+  colonnade-functions:
+    github: colonnade-cr/functions
     branch: main
