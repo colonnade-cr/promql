@@ -1,7 +1,0 @@
-require "promql"
-require "colonnade-engine"
-require "colonnade-functions"
-require "./colonnade/promql/ast"
-require "./colonnade/promql/engine"
-require "./colonnade/promql/logical_planner"
-require "./colonnade/promql/http_api"

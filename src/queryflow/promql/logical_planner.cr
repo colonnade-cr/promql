@@ -1,8 +1,8 @@
-require "colonnade-engine"
+require "queryflow-engine"
 require "./ast"
 require "./engine"
 
-module Colonnade
+module QueryFlow
   module PromQL
     # Canonical columnar output schema for all PromQL logical & physical plans:
     # `(timestamp: Int64 epoch ns, labels: Utf8View canonical JSON, value: Float64)`.
@@ -14,7 +14,7 @@ module Colonnade
 
     # Optional label projection applied by `PromEvalExec` when an outer PromQL
     # aggregation (`sum`/`avg`/`min`/`max`/`count` with `by`/`without`) has been
-    # pushed down into a native Colonnade `Plan::Aggregate`.
+    # pushed down into a native QueryFlow `Plan::Aggregate`.
     struct LabelRewrite
       # Label names retained (`by`) or excluded (`without`) during grouping.
       getter grouping : Array(String)
@@ -61,16 +61,16 @@ module Colonnade
     # Logical plan node representing vectorized PromQL evaluation over one or more
     # relational selector scan subplans (`TableScan` / `Filter` / `Projection`).
     #
-    # Fully compatible with Colonnade's `LogicalOptimizer` (which optimizes child
+    # Fully compatible with QueryFlow's `LogicalOptimizer` (which optimizes child
     # `Filter`/`Projection`/`TableScan` subtrees), `LogicalPlan#explain`, and
     # `PhysicalPlanner` / `Session#collect`.
     #
     # ```
-    # planner = Colonnade::PromQL::LogicalPlanner.new(session)
+    # planner = QueryFlow::PromQL::LogicalPlanner.new(session)
     # plan = session.optimize(planner.plan("rate(http_requests_total[5m])", eval_time_sec))
     # puts plan.explain
     # ```
-    class PromEvalPlan < ::Colonnade::LogicalPlan
+    class PromEvalPlan < ::QueryFlow::LogicalPlan
       # PromQL AST expression evaluated by this plan node.
       getter expr : Expr
       # Evaluation window start timestamp in epoch nanoseconds (or instant eval timestamp).
@@ -84,7 +84,7 @@ module Colonnade
       # Selector metadata matching `#input_plans` positionally.
       getter bindings : Array(SelectorBinding)
       # Child relational scan subplans feeding each bound `VectorSelector`.
-      getter input_plans : Array(::Colonnade::LogicalPlan)
+      getter input_plans : Array(::QueryFlow::LogicalPlan)
       # Optional label projection applied before a pushed-down relational `Plan::Aggregate`.
       getter label_rewrite : LabelRewrite?
       # Returns `true` when `__name__` should be stripped from emitted sample labels.
@@ -98,7 +98,7 @@ module Colonnade
         @step_ns : Int64?,
         @lookback_ns : Int64,
         @bindings : Array(SelectorBinding),
-        @input_plans : Array(::Colonnade::LogicalPlan),
+        @input_plans : Array(::QueryFlow::LogicalPlan),
         @label_rewrite : LabelRewrite? = nil,
         @drop_metric_name : Bool = false,
       )
@@ -118,12 +118,12 @@ module Colonnade
       end
 
       # Returns `#input_plans` so optimizer rules can traverse and rewrite child scans.
-      def children : Array(::Colonnade::LogicalPlan)
+      def children : Array(::QueryFlow::LogicalPlan)
         @input_plans
       end
 
       # Rebuilds this `PromEvalPlan` with rewritten `children` produced by the logical optimizer.
-      def with_new_children(children : Array(::Colonnade::LogicalPlan)) : ::Colonnade::LogicalPlan
+      def with_new_children(children : Array(::QueryFlow::LogicalPlan)) : ::QueryFlow::LogicalPlan
         PromEvalPlan.new(
           @expr,
           @start_ns,
@@ -158,12 +158,12 @@ module Colonnade
     # off-GC `Arrow::RecordBatch`es allocated from `TaskContext#memory_pool`.
     #
     # ```
-    # logical = Colonnade::PromQL::LogicalPlanner.new(session).plan("up", eval_time_sec)
+    # logical = QueryFlow::PromQL::LogicalPlanner.new(session).plan("up", eval_time_sec)
     # physical = session.create_physical_plan(logical)
     # batches = session.collect(logical)
     # batches.each(&.release)
     # ```
-    class PromEvalExec < ::Colonnade::ExecutionPlan
+    class PromEvalExec < ::QueryFlow::ExecutionPlan
       # PromQL AST expression evaluated by this physical operator.
       getter expr : Expr
       # Evaluation window start timestamp in epoch nanoseconds (or instant eval timestamp).
@@ -177,7 +177,7 @@ module Colonnade
       # Selector metadata matching `#input_execs` positionally.
       getter bindings : Array(SelectorBinding)
       # Child physical scan plans supplying samples for each bound selector.
-      getter input_execs : Array(::Colonnade::ExecutionPlan)
+      getter input_execs : Array(::QueryFlow::ExecutionPlan)
       # Optional label projection applied before a pushed-down relational aggregate.
       getter label_rewrite : LabelRewrite?
       # Returns `true` when `__name__` should be removed from emitted sample labels.
@@ -191,7 +191,7 @@ module Colonnade
         @step_ns : Int64?,
         @lookback_ns : Int64,
         @bindings : Array(SelectorBinding),
-        @input_execs : Array(::Colonnade::ExecutionPlan),
+        @input_execs : Array(::QueryFlow::ExecutionPlan),
         @label_rewrite : LabelRewrite? = nil,
         @drop_metric_name : Bool = false,
       )
@@ -208,7 +208,7 @@ module Colonnade
       end
 
       # Returns `#input_execs` representing each bound selector scan subtree.
-      def children : Array(::Colonnade::ExecutionPlan)
+      def children : Array(::QueryFlow::ExecutionPlan)
         @input_execs
       end
 
@@ -218,7 +218,7 @@ module Colonnade
       end
 
       # Rebuilds this `PromEvalExec` with rewritten child physical plans.
-      def with_new_children(children : Array(::Colonnade::ExecutionPlan)) : ::Colonnade::ExecutionPlan
+      def with_new_children(children : Array(::QueryFlow::ExecutionPlan)) : ::QueryFlow::ExecutionPlan
         PromEvalExec.new(
           @expr,
           @start_ns,
@@ -263,7 +263,7 @@ module Colonnade
       end
 
       private def scan_selector_input(
-        input_exec : ::Colonnade::ExecutionPlan,
+        input_exec : ::QueryFlow::ExecutionPlan,
         binding : SelectorBinding,
         context : TaskContext,
       ) : Array(Evaluator::CachedSeries)
@@ -449,7 +449,7 @@ module Colonnade
       end
     end
 
-    # Compiles PromQL queries & ASTs into genuine Colonnade `LogicalPlan` trees
+    # Compiles PromQL queries & ASTs into genuine QueryFlow `LogicalPlan` trees
     # combining relational `TableScan` + `Filter` + `Projection` + `Aggregate` +
     # `Sort` + `Limit` operators (where pushable) with `PromEvalPlan` /
     # `PromEvalExec` for PromQL range/rate/histogram/vector-matching semantics.
@@ -461,7 +461,7 @@ module Colonnade
     # - `session.collect(plan)` returning standard `Array(Arrow::RecordBatch)`
     #
     # ```
-    # planner = Colonnade::PromQL::LogicalPlanner.new(session)
+    # planner = QueryFlow::PromQL::LogicalPlanner.new(session)
     # plan = planner.plan(%{sum by (service_name) (rate(http_requests_total[5m]))}, eval_time_sec)
     # puts plan.explain
     # batches = session.collect(plan)
@@ -470,32 +470,32 @@ module Colonnade
     class LogicalPlanner
       # :nodoc:
       PUSHABLE_AGG_MAP = {
-        "sum"   => ::Colonnade::AggregateFunc::Sum,
-        "avg"   => ::Colonnade::AggregateFunc::Avg,
-        "min"   => ::Colonnade::AggregateFunc::Min,
-        "max"   => ::Colonnade::AggregateFunc::Max,
-        "count" => ::Colonnade::AggregateFunc::Count,
+        "sum"   => ::QueryFlow::AggregateFunc::Sum,
+        "avg"   => ::QueryFlow::AggregateFunc::Avg,
+        "min"   => ::QueryFlow::AggregateFunc::Min,
+        "max"   => ::QueryFlow::AggregateFunc::Max,
+        "count" => ::QueryFlow::AggregateFunc::Count,
       }
 
       # :nodoc:
       SCALAR_CMP_MAP = {
-        "==" => ::Colonnade::BinaryOp::Eq,
-        "!=" => ::Colonnade::BinaryOp::Neq,
-        "<"  => ::Colonnade::BinaryOp::Lt,
-        "<=" => ::Colonnade::BinaryOp::Lte,
-        ">"  => ::Colonnade::BinaryOp::Gt,
-        ">=" => ::Colonnade::BinaryOp::Gte,
+        "==" => ::QueryFlow::BinaryOp::Eq,
+        "!=" => ::QueryFlow::BinaryOp::Neq,
+        "<"  => ::QueryFlow::BinaryOp::Lt,
+        "<=" => ::QueryFlow::BinaryOp::Lte,
+        ">"  => ::QueryFlow::BinaryOp::Gt,
+        ">=" => ::QueryFlow::BinaryOp::Gte,
       }
 
       # :nodoc:
       SCALAR_ARITH_MAP = {
-        "+" => ::Colonnade::BinaryOp::Add,
-        "-" => ::Colonnade::BinaryOp::Sub,
-        "*" => ::Colonnade::BinaryOp::Mul,
-        "/" => ::Colonnade::BinaryOp::Div,
+        "+" => ::QueryFlow::BinaryOp::Add,
+        "-" => ::QueryFlow::BinaryOp::Sub,
+        "*" => ::QueryFlow::BinaryOp::Mul,
+        "/" => ::QueryFlow::BinaryOp::Div,
       }
 
-      # Colonnade session used to resolve registered metric tables.
+      # QueryFlow session used to resolve registered metric tables.
       getter session : Session
       # Metric table column mapping used when building selector scan plans.
       getter table_schema : MetricTableSchema
@@ -505,7 +505,7 @@ module Colonnade
       # Creates a `LogicalPlanner` targeting `metrics_table` (or a custom `table_schema`) in `session`.
       #
       # ```
-      # planner = Colonnade::PromQL::LogicalPlanner.new(session, metrics_table: "otel_metrics")
+      # planner = QueryFlow::PromQL::LogicalPlanner.new(session, metrics_table: "otel_metrics")
       # ```
       def initialize(
         @session : Session,
@@ -516,28 +516,28 @@ module Colonnade
         @table_schema = table_schema || MetricTableSchema.otel_default(metrics_table)
       end
 
-      # Compiles a PromQL instant query string into a `Colonnade::LogicalPlan`.
+      # Compiles a PromQL instant query string into a `QueryFlow::LogicalPlan`.
       def plan(
         promql : String,
         eval_time_sec : Float64 = Time.utc.to_unix_f,
         tenant_id : String? = nil,
-      ) : ::Colonnade::LogicalPlan
+      ) : ::QueryFlow::LogicalPlan
         plan_instant(promql, eval_time_sec, tenant_id)
       end
 
-      # Compiles a PromQL instant query string into a `Colonnade::LogicalPlan`.
+      # Compiles a PromQL instant query string into a `QueryFlow::LogicalPlan`.
       def plan_instant(
         promql : String,
         eval_time_sec : Float64 = Time.utc.to_unix_f,
         tenant_id : String? = nil,
-      ) : ::Colonnade::LogicalPlan
+      ) : ::QueryFlow::LogicalPlan
         ast = Parser.parse(promql)
         eval_ns = (eval_time_sec * 1_000_000_000.0).to_i64
         plan_expr(ast, eval_ns, eval_ns, nil, tenant_id)
       end
 
       # Compiles a PromQL range query string over `[start_sec, end_sec]` with
-      # `step_sec` into a `Colonnade::LogicalPlan`.
+      # `step_sec` into a `QueryFlow::LogicalPlan`.
       #
       # ```
       # plan = planner.plan_range(
@@ -553,7 +553,7 @@ module Colonnade
         end_sec : Float64,
         step_sec : Float64,
         tenant_id : String? = nil,
-      ) : ::Colonnade::LogicalPlan
+      ) : ::QueryFlow::LogicalPlan
         raise ArgumentError.new("step must be > 0") if step_sec <= 0.0
         raise ArgumentError.new("end must be >= start") if end_sec < start_sec
 
@@ -566,9 +566,9 @@ module Colonnade
         plan_expr(ast, start_ns, end_ns, step_ns, tenant_id)
       end
 
-      # Compiles a parsed PromQL `Expr` AST into a `Colonnade::LogicalPlan`,
+      # Compiles a parsed PromQL `Expr` AST into a `QueryFlow::LogicalPlan`,
       # pushing aggregations, scalar filters, scalar arithmetic projections,
-      # and topk/bottomk sorts/limits into native Colonnade relational operators
+      # and topk/bottomk sorts/limits into native QueryFlow relational operators
       # wherever semantically equivalent.
       def plan_expr(
         ast : Expr,
@@ -577,7 +577,7 @@ module Colonnade
         step_ns : Int64? = nil,
         tenant_id : String? = nil,
         drop_metric_name : Bool = false,
-      ) : ::Colonnade::LogicalPlan
+      ) : ::QueryFlow::LogicalPlan
         case ast
         when AggregateExpr
           # Push `sum`/`avg`/`min`/`max`/`count` (with `by` or `without`) into native `Plan::Aggregate`!
@@ -588,20 +588,20 @@ module Colonnade
               label_rewrite: rw, drop_metric_name: false
             )
             group_exprs = [
-              ::Colonnade::ColumnExpr.new("timestamp").as(::Colonnade::LogicalExpr),
-              ::Colonnade::ColumnExpr.new("labels").as(::Colonnade::LogicalExpr),
+              ::QueryFlow::ColumnExpr.new("timestamp").as(::QueryFlow::LogicalExpr),
+              ::QueryFlow::ColumnExpr.new("labels").as(::QueryFlow::LogicalExpr),
             ]
-            agg_expr = ::Colonnade::AggregateExpr.new(agg_func, ::Colonnade::ColumnExpr.new("value")).alias("value")
-            agg_plan = ::Colonnade::Plan::Aggregate.new(child, group_exprs, [agg_expr.as(::Colonnade::LogicalExpr)])
+            agg_expr = ::QueryFlow::AggregateExpr.new(agg_func, ::QueryFlow::ColumnExpr.new("value")).alias("value")
+            agg_plan = ::QueryFlow::Plan::Aggregate.new(child, group_exprs, [agg_expr.as(::QueryFlow::LogicalExpr)])
 
             if ast.op == "count"
               # PromQL `count` yields Float64; cast Int64 COUNT to Float64 to keep canonical schema.
-              return ::Colonnade::Plan::Projection.new(
+              return ::QueryFlow::Plan::Projection.new(
                 agg_plan,
                 [
-                  ::Colonnade::ColumnExpr.new("timestamp").as(::Colonnade::LogicalExpr),
-                  ::Colonnade::ColumnExpr.new("labels").as(::Colonnade::LogicalExpr),
-                  ::Colonnade::CastExpr.new(::Colonnade::ColumnExpr.new("value"), Arrow::DataType.float64).alias("value").as(::Colonnade::LogicalExpr),
+                  ::QueryFlow::ColumnExpr.new("timestamp").as(::QueryFlow::LogicalExpr),
+                  ::QueryFlow::ColumnExpr.new("labels").as(::QueryFlow::LogicalExpr),
+                  ::QueryFlow::CastExpr.new(::QueryFlow::ColumnExpr.new("value"), Arrow::DataType.float64).alias("value").as(::QueryFlow::LogicalExpr),
                 ],
               )
             end
@@ -613,24 +613,24 @@ module Colonnade
             if (p = ast.param) && p.is_a?(NumberLit)
               k_val = p.value
               if k_val.nan? || k_val < 1.0
-                return ::Colonnade::Plan::EmptyRelation.new(PROMQL_SCHEMA)
+                return ::QueryFlow::Plan::EmptyRelation.new(PROMQL_SCHEMA)
               end
               k = k_val >= Int64::MAX.to_f64 ? Int64::MAX : k_val.to_i64
               inner = plan_expr(ast.expr, start_ns, end_ns, step_ns, tenant_id)
-              not_nan = ::Colonnade::BinaryExpr.new(
-                ::Colonnade::ColumnExpr.new("value"),
-                ::Colonnade::BinaryOp::Eq,
-                ::Colonnade::ColumnExpr.new("value"),
+              not_nan = ::QueryFlow::BinaryExpr.new(
+                ::QueryFlow::ColumnExpr.new("value"),
+                ::QueryFlow::BinaryOp::Eq,
+                ::QueryFlow::ColumnExpr.new("value"),
               )
-              filtered = ::Colonnade::Plan::Filter.new(inner, not_nan)
-              sorted = ::Colonnade::Plan::Sort.new(
+              filtered = ::QueryFlow::Plan::Filter.new(inner, not_nan)
+              sorted = ::QueryFlow::Plan::Sort.new(
                 filtered,
                 [
-                  ::Colonnade::SortExpr.new(::Colonnade::ColumnExpr.new("value"), asc: ast.op == "bottomk"),
-                  ::Colonnade::SortExpr.new(::Colonnade::ColumnExpr.new("labels"), asc: true),
+                  ::QueryFlow::SortExpr.new(::QueryFlow::ColumnExpr.new("value"), asc: ast.op == "bottomk"),
+                  ::QueryFlow::SortExpr.new(::QueryFlow::ColumnExpr.new("labels"), asc: true),
                 ],
               )
-              return ::Colonnade::Plan::Limit.new(sorted, 0_i64, k)
+              return ::QueryFlow::Plan::Limit.new(sorted, 0_i64, k)
             end
           end
         when UnaryExpr
@@ -638,17 +638,17 @@ module Colonnade
             return plan_expr(ast.expr, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: drop_metric_name)
           elsif ast.op == "-" && !Evaluator.is_scalar_expr?(ast.expr)
             inner = plan_expr(ast.expr, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: true)
-            val_expr = ::Colonnade::BinaryExpr.new(
-              ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(-1.0)),
-              ::Colonnade::BinaryOp::Mul,
-              ::Colonnade::ColumnExpr.new("value"),
+            val_expr = ::QueryFlow::BinaryExpr.new(
+              ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(-1.0)),
+              ::QueryFlow::BinaryOp::Mul,
+              ::QueryFlow::ColumnExpr.new("value"),
             ).alias("value")
-            return ::Colonnade::Plan::Projection.new(
+            return ::QueryFlow::Plan::Projection.new(
               inner,
               [
-                ::Colonnade::ColumnExpr.new("timestamp").as(::Colonnade::LogicalExpr),
-                ::Colonnade::ColumnExpr.new("labels").as(::Colonnade::LogicalExpr),
-                val_expr.as(::Colonnade::LogicalExpr),
+                ::QueryFlow::ColumnExpr.new("timestamp").as(::QueryFlow::LogicalExpr),
+                ::QueryFlow::ColumnExpr.new("labels").as(::QueryFlow::LogicalExpr),
+                val_expr.as(::QueryFlow::LogicalExpr),
               ],
             )
           end
@@ -657,20 +657,20 @@ module Colonnade
           if !ast.matching.return_bool? && (cmp_op = SCALAR_CMP_MAP[ast.op]?)
             if ast.rhs.is_a?(NumberLit) && !Evaluator.is_scalar_expr?(ast.lhs)
               inner = plan_expr(ast.lhs, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: drop_metric_name)
-              pred = ::Colonnade::BinaryExpr.new(
-                ::Colonnade::ColumnExpr.new("value"),
+              pred = ::QueryFlow::BinaryExpr.new(
+                ::QueryFlow::ColumnExpr.new("value"),
                 cmp_op,
-                ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(ast.rhs.as(NumberLit).value)),
+                ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(ast.rhs.as(NumberLit).value)),
               )
-              return ::Colonnade::Plan::Filter.new(inner, pred)
+              return ::QueryFlow::Plan::Filter.new(inner, pred)
             elsif ast.lhs.is_a?(NumberLit) && !Evaluator.is_scalar_expr?(ast.rhs)
               inner = plan_expr(ast.rhs, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: drop_metric_name)
-              pred = ::Colonnade::BinaryExpr.new(
-                ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(ast.lhs.as(NumberLit).value)),
+              pred = ::QueryFlow::BinaryExpr.new(
+                ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(ast.lhs.as(NumberLit).value)),
                 cmp_op,
-                ::Colonnade::ColumnExpr.new("value"),
+                ::QueryFlow::ColumnExpr.new("value"),
               )
-              return ::Colonnade::Plan::Filter.new(inner, pred)
+              return ::QueryFlow::Plan::Filter.new(inner, pred)
             end
           end
 
@@ -678,32 +678,32 @@ module Colonnade
           if arith_op = SCALAR_ARITH_MAP[ast.op]?
             if ast.rhs.is_a?(NumberLit) && !Evaluator.is_scalar_expr?(ast.lhs)
               inner = plan_expr(ast.lhs, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: true)
-              val_expr = ::Colonnade::BinaryExpr.new(
-                ::Colonnade::ColumnExpr.new("value"),
+              val_expr = ::QueryFlow::BinaryExpr.new(
+                ::QueryFlow::ColumnExpr.new("value"),
                 arith_op,
-                ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(ast.rhs.as(NumberLit).value)),
+                ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(ast.rhs.as(NumberLit).value)),
               ).alias("value")
-              return ::Colonnade::Plan::Projection.new(
+              return ::QueryFlow::Plan::Projection.new(
                 inner,
                 [
-                  ::Colonnade::ColumnExpr.new("timestamp").as(::Colonnade::LogicalExpr),
-                  ::Colonnade::ColumnExpr.new("labels").as(::Colonnade::LogicalExpr),
-                  val_expr.as(::Colonnade::LogicalExpr),
+                  ::QueryFlow::ColumnExpr.new("timestamp").as(::QueryFlow::LogicalExpr),
+                  ::QueryFlow::ColumnExpr.new("labels").as(::QueryFlow::LogicalExpr),
+                  val_expr.as(::QueryFlow::LogicalExpr),
                 ],
               )
             elsif ast.lhs.is_a?(NumberLit) && !Evaluator.is_scalar_expr?(ast.rhs)
               inner = plan_expr(ast.rhs, start_ns, end_ns, step_ns, tenant_id, drop_metric_name: true)
-              val_expr = ::Colonnade::BinaryExpr.new(
-                ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(ast.lhs.as(NumberLit).value)),
+              val_expr = ::QueryFlow::BinaryExpr.new(
+                ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(ast.lhs.as(NumberLit).value)),
                 arith_op,
-                ::Colonnade::ColumnExpr.new("value"),
+                ::QueryFlow::ColumnExpr.new("value"),
               ).alias("value")
-              return ::Colonnade::Plan::Projection.new(
+              return ::QueryFlow::Plan::Projection.new(
                 inner,
                 [
-                  ::Colonnade::ColumnExpr.new("timestamp").as(::Colonnade::LogicalExpr),
-                  ::Colonnade::ColumnExpr.new("labels").as(::Colonnade::LogicalExpr),
-                  val_expr.as(::Colonnade::LogicalExpr),
+                  ::QueryFlow::ColumnExpr.new("timestamp").as(::QueryFlow::LogicalExpr),
+                  ::QueryFlow::ColumnExpr.new("labels").as(::QueryFlow::LogicalExpr),
+                  val_expr.as(::QueryFlow::LogicalExpr),
                 ],
               )
             end
@@ -729,7 +729,7 @@ module Colonnade
         Evaluator.collect_selectors(ast, start_ns, end_ns, start_ns, end_ns, @lookback_ns, selectors)
 
         bindings = Array(SelectorBinding).new(selectors.size)
-        input_plans = Array(::Colonnade::LogicalPlan).new(selectors.size)
+        input_plans = Array(::QueryFlow::LogicalPlan).new(selectors.size)
 
         selectors.each do |sel_key, (selector, fetch_start, fetch_end)|
           scan_plan, binding = build_selector_scan_plan(sel_key, selector, fetch_start, fetch_end, tenant_id)
@@ -756,7 +756,7 @@ module Colonnade
         fetch_start_ns : Int64,
         fetch_end_ns : Int64,
         tenant_id : String?,
-      ) : {::Colonnade::LogicalPlan, SelectorBinding}
+      ) : {::QueryFlow::LogicalPlan, SelectorBinding}
         ref = TableReference.parse(@table_schema.table_name)
         provider = @session.resolve_table(ref)
         raw_schema = provider.schema
@@ -782,24 +782,24 @@ module Colonnade
         end_lit = make_timestamp_literal(ts_field.data_type, end_val)
 
         predicates = [
-          ::Colonnade::BinaryExpr.new(::Colonnade::ColumnExpr.new(ts_col), ::Colonnade::BinaryOp::Gte, start_lit).as(::Colonnade::LogicalExpr),
-          ::Colonnade::BinaryExpr.new(::Colonnade::ColumnExpr.new(ts_col), ::Colonnade::BinaryOp::Lte, end_lit).as(::Colonnade::LogicalExpr),
+          ::QueryFlow::BinaryExpr.new(::QueryFlow::ColumnExpr.new(ts_col), ::QueryFlow::BinaryOp::Gte, start_lit).as(::QueryFlow::LogicalExpr),
+          ::QueryFlow::BinaryExpr.new(::QueryFlow::ColumnExpr.new(ts_col), ::QueryFlow::BinaryOp::Lte, end_lit).as(::QueryFlow::LogicalExpr),
         ]
 
         if (tid = tenant_id) && has_tenant && tenant_col
-          predicates << ::Colonnade::BinaryExpr.new(
-            ::Colonnade::ColumnExpr.new(tenant_col),
-            ::Colonnade::BinaryOp::Eq,
-            ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(tid)),
+          predicates << ::QueryFlow::BinaryExpr.new(
+            ::QueryFlow::ColumnExpr.new(tenant_col),
+            ::QueryFlow::BinaryOp::Eq,
+            ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(tid)),
           )
         end
 
         metric_name = extract_metric_name(selector)
         if !metric_name.empty? && has_name
-          predicates << ::Colonnade::BinaryExpr.new(
-            ::Colonnade::ColumnExpr.new(name_col),
-            ::Colonnade::BinaryOp::Eq,
-            ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(metric_name)),
+          predicates << ::QueryFlow::BinaryExpr.new(
+            ::QueryFlow::ColumnExpr.new(name_col),
+            ::QueryFlow::BinaryOp::Eq,
+            ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(metric_name)),
           )
         end
 
@@ -823,24 +823,24 @@ module Colonnade
           next if m.name == "__name__"
           if direct_cols.includes?(m.name)
             if m.op.eq?
-              predicates << ::Colonnade::BinaryExpr.new(
-                ::Colonnade::ColumnExpr.new(m.name),
-                ::Colonnade::BinaryOp::Eq,
-                ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(m.value)),
+              predicates << ::QueryFlow::BinaryExpr.new(
+                ::QueryFlow::ColumnExpr.new(m.name),
+                ::QueryFlow::BinaryOp::Eq,
+                ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(m.value)),
               )
             elsif m.op.neq?
-              predicates << ::Colonnade::BinaryExpr.new(
-                ::Colonnade::ColumnExpr.new(m.name),
-                ::Colonnade::BinaryOp::Neq,
-                ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(m.value)),
+              predicates << ::QueryFlow::BinaryExpr.new(
+                ::QueryFlow::ColumnExpr.new(m.name),
+                ::QueryFlow::BinaryOp::Neq,
+                ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(m.value)),
               )
             end
           end
         end
 
-        scan = ::Colonnade::Plan::TableScan.new(ref.to_s, provider)
-        combined_pred = ::Colonnade::LogicalExpr.combine_conjuncts(predicates)
-        filtered = combined_pred ? ::Colonnade::Plan::Filter.new(scan, combined_pred) : scan
+        scan = ::QueryFlow::Plan::TableScan.new(ref.to_s, provider)
+        combined_pred = ::QueryFlow::LogicalExpr.combine_conjuncts(predicates)
+        filtered = combined_pred ? ::QueryFlow::Plan::Filter.new(scan, combined_pred) : scan
 
         proj_names = [ts_col, val_col]
         proj_names << name_col if has_name
@@ -848,20 +848,20 @@ module Colonnade
         proj_names << attrs_col if has_attrs && attrs_col && !proj_names.includes?(attrs_col)
         extra_label_cols.each { |lc| proj_names << lc unless proj_names.includes?(lc) }
 
-        proj_exprs = proj_names.map { |c| ::Colonnade::ColumnExpr.new(c).as(::Colonnade::LogicalExpr) }
-        projected = ::Colonnade::Plan::Projection.new(filtered, proj_exprs)
+        proj_exprs = proj_names.map { |c| ::QueryFlow::ColumnExpr.new(c).as(::QueryFlow::LogicalExpr) }
+        projected = ::QueryFlow::Plan::Projection.new(filtered, proj_exprs)
 
         binding = SelectorBinding.new(sel_key, selector, resolved, extra_label_cols)
         {projected, binding}
       end
 
-      private def make_timestamp_literal(dt : Arrow::DataType, value : Int64) : ::Colonnade::LiteralExpr
+      private def make_timestamp_literal(dt : Arrow::DataType, value : Int64) : ::QueryFlow::LiteralExpr
         if dt.kind.timestamp?
-          ::Colonnade::LiteralExpr.new(
-            ::Colonnade::ScalarValue.timestamp(value, dt.time_unit || Arrow::TimeUnit::Nanosecond, dt.timezone)
+          ::QueryFlow::LiteralExpr.new(
+            ::QueryFlow::ScalarValue.timestamp(value, dt.time_unit || Arrow::TimeUnit::Nanosecond, dt.timezone)
           )
         else
-          ::Colonnade::LiteralExpr.new(::Colonnade::ScalarValue.from(value))
+          ::QueryFlow::LiteralExpr.new(::QueryFlow::ScalarValue.from(value))
         end
       end
 
@@ -875,7 +875,7 @@ module Colonnade
     end
   end
 
-  # Extends Colonnade's `PhysicalPlanner` to compile `PromQL::PromEvalPlan` nodes
+  # Extends QueryFlow's `PhysicalPlanner` to compile `PromQL::PromEvalPlan` nodes
   # into `PromQL::PromEvalExec` operators while delegating all standard relational
   # plans to the built-in planner.
   class PhysicalPlanner

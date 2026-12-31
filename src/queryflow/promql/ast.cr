@@ -1,18 +1,18 @@
 require "json"
 require "promql"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   # Pure-Crystal PromQL parser, AST (re-exported from `Qard/promql.cr`),
   # relational `LogicalPlanner` / `ExecutionPlan`, vectorized $O(S + T)$
   # sliding-window evaluator (`Evaluator` / `Engine`), and Prometheus/Grafana
   # HTTP API handler (`HttpApiHandler`).
   #
   # ```
-  # require "colonnade-promql"
+  # require "queryflow-promql"
   #
-  # ast = Colonnade::PromQL.parse(%{sum by (service_name) (rate(http_requests_total[5m]))})
-  # planner = Colonnade::PromQL::LogicalPlanner.new(session)
+  # ast = QueryFlow::PromQL.parse(%{sum by (service_name) (rate(http_requests_total[5m]))})
+  # planner = QueryFlow::PromQL::LogicalPlanner.new(session)
   # plan = planner.plan(%{http_requests_total{env="prod"}}, Time.utc.to_unix_f)
   # batches = session.collect(plan)
   # batches.each(&.release)
@@ -59,7 +59,7 @@ module Colonnade
     alias Parser = ::PromQL::Parser
 
     # Raised when an HTTP request body exceeds configured safety limits.
-    class PayloadTooLargeError < Colonnade::Error
+    class PayloadTooLargeError < QueryFlow::Error
       # Configured maximum allowed request body size in bytes.
       getter limit_bytes : Int64
 
@@ -72,7 +72,7 @@ module Colonnade
     # Metric family metadata returned by `/api/v1/metadata`.
     #
     # ```
-    # meta = Colonnade::PromQL::MetricMeta.new(
+    # meta = QueryFlow::PromQL::MetricMeta.new(
     #   metric_type: "counter",
     #   help: "Total HTTP requests processed",
     #   unit: "requests",
@@ -91,11 +91,11 @@ module Colonnade
       end
     end
 
-    # Configurable metric table schema mapping PromQL concepts onto any Colonnade
+    # Configurable metric table schema mapping PromQL concepts onto any QueryFlow
     # table (OTel `otel_metrics`, generic `metrics`, or custom metric tables).
     #
     # ```
-    # schema = Colonnade::PromQL::MetricTableSchema.new(
+    # schema = QueryFlow::PromQL::MetricTableSchema.new(
     #   table_name: "metrics",
     #   metric_name_column: "metric_name",
     #   timestamp_column: "ts",
@@ -104,7 +104,7 @@ module Colonnade
     #   label_columns: ["region", "env"],
     #   timestamp_unit: Arrow::TimeUnit::Millisecond,
     # )
-    # engine = Colonnade::PromQL::Engine.new(session, table_schema: schema)
+    # engine = QueryFlow::PromQL::Engine.new(session, table_schema: schema)
     # ```
     struct MetricTableSchema
       # Registered table name (optionally schema/catalog qualified) queried for metric samples.
@@ -128,7 +128,7 @@ module Colonnade
       # Time resolution of values stored in `#timestamp_column`.
       getter timestamp_unit : Arrow::TimeUnit
 
-      # Creates a `MetricTableSchema` describing how a Colonnade table maps to PromQL columns.
+      # Creates a `MetricTableSchema` describing how a QueryFlow table maps to PromQL columns.
       def initialize(
         @table_name : String = "otel_metrics",
         @metric_name_column : String = "metric_name",
@@ -143,7 +143,7 @@ module Colonnade
       )
       end
 
-      # Default schema matching Colonnade OTel's `otel_metrics` table while also
+      # Default schema matching QueryFlow OTel's `otel_metrics` table while also
       # gracefully auto-adapting to `metric_name`/`timestamp`/`attributes` aliases.
       def self.otel_default(table_name : String = "otel_metrics") : MetricTableSchema
         new(
@@ -276,7 +276,7 @@ module Colonnade
     end
 
     # Optional inverted series index interface decoupling PromQL from any
-    # specific ingestion store (such as `Colonnade::Otel::SeriesStore`).
+    # specific ingestion store (such as `QueryFlow::Otel::SeriesStore`).
     #
     # Implement this module and pass it to `Engine.new(session, series_store: index)`
     # to accelerate `/api/v1/labels`, `/api/v1/series`, and selector `series_id` pruning.
@@ -300,7 +300,7 @@ module Colonnade
     # Single evaluated PromQL instant vector sample (`labels`, `timestamp_sec`, `value`).
     #
     # ```
-    # sample = Colonnade::PromQL::InstantSample.new(
+    # sample = QueryFlow::PromQL::InstantSample.new(
     #   {"__name__" => "up", "job" => "api"},
     #   1_700_000_000.0,
     #   1.0,
@@ -322,7 +322,7 @@ module Colonnade
     # Evaluated PromQL range matrix series (`labels` paired with `{timestamp_sec, value}` steps).
     #
     # ```
-    # series = Colonnade::PromQL::RangeSeries.new(
+    # series = QueryFlow::PromQL::RangeSeries.new(
     #   {"job" => "api"},
     #   [{1_700_000_000.0, 12.5}, {1_700_000_060.0, 14.0}],
     # )
@@ -341,7 +341,7 @@ module Colonnade
     # Parses a PromQL query string into an `Expr` AST.
     #
     # ```
-    # expr = Colonnade::PromQL.parse(%{rate(http_requests_total{status=~"5.."}[5m])})
+    # expr = QueryFlow::PromQL.parse(%{rate(http_requests_total{status=~"5.."}[5m])})
     # ```
     def self.parse(input : String) : Expr
       ::PromQL.parse(input)
@@ -350,7 +350,7 @@ module Colonnade
     # Parses PromQL duration literals such as `5m`, `30s`, `1h30m`, `500ms`.
     #
     # ```
-    # ns = Colonnade::PromQL.parse_duration_ns("5m") # => 300_000_000_000_i64
+    # ns = QueryFlow::PromQL.parse_duration_ns("5m") # => 300_000_000_000_i64
     # ```
     def self.parse_duration_ns(raw : String, allow_zero : Bool = false) : Int64
       ::PromQL.parse_duration_ns(raw, allow_zero: allow_zero)
