@@ -1,13 +1,13 @@
 require "file_utils"
 require "json"
-require "../src/colonnade-promql"
+require "../src/queryflow-promql"
 
-# Self-contained external validation suite for colonnade-promql:
-# Validates Colonnade::PromQL::Parser against Rust promql-parser 0.11 across
+# Self-contained external validation suite for queryflow-promql:
+# Validates QueryFlow::PromQL::Parser against Rust promql-parser 0.11 across
 # 63 valid & intentionally invalid PromQL queries (0 parse ok/fail mismatches,
 # 0 AST kind mismatches).
 #
-# Run from shards/colonnade-promql:
+# Run from shards/queryflow-promql:
 #   crystal run -Dexecution_context interop/validate.cr
 
 RS_DIR = File.join(__DIR__, "rs")
@@ -41,27 +41,27 @@ def ensure_rust_helper! : String
   RS_BIN
 end
 
-def crystal_promql_expr_kind(expr : Colonnade::PromQL::Expr) : String
+def crystal_promql_expr_kind(expr : QueryFlow::PromQL::Expr) : String
   case expr
-  when Colonnade::PromQL::AggregateExpr  then "aggregate"
-  when Colonnade::PromQL::UnaryExpr      then "unary"
-  when Colonnade::PromQL::BinaryExpr     then "binary"
-  when Colonnade::PromQL::SubqueryExpr   then "subquery"
-  when Colonnade::PromQL::NumberLit      then "number"
-  when Colonnade::PromQL::StringLit      then "string"
-  when Colonnade::PromQL::VectorSelector then "vector_selector"
-  when Colonnade::PromQL::MatrixSelector then "matrix_selector"
-  when Colonnade::PromQL::CallExpr       then "call"
+  when QueryFlow::PromQL::AggregateExpr  then "aggregate"
+  when QueryFlow::PromQL::UnaryExpr      then "unary"
+  when QueryFlow::PromQL::BinaryExpr     then "binary"
+  when QueryFlow::PromQL::SubqueryExpr   then "subquery"
+  when QueryFlow::PromQL::NumberLit      then "number"
+  when QueryFlow::PromQL::StringLit      then "string"
+  when QueryFlow::PromQL::VectorSelector then "vector_selector"
+  when QueryFlow::PromQL::MatrixSelector then "matrix_selector"
+  when QueryFlow::PromQL::CallExpr       then "call"
   else                                        "unknown"
   end
 end
 
 puts "========================================================================"
-puts "colonnade-promql External Interop Validation vs. Rust promql-parser 0.11"
+puts "queryflow-promql External Interop Validation vs. Rust promql-parser 0.11"
 puts "========================================================================"
 
 t0 = Time.instant
-work_dir = File.tempname("colonnade_promql_interop")
+work_dir = File.tempname("queryflow_promql_interop")
 Dir.mkdir_p(work_dir)
 
 begin
@@ -167,7 +167,7 @@ begin
     crystal_kind : String? = nil
     crystal_err : String? = nil
     begin
-      ast = Colonnade::PromQL::Parser.parse(q)
+      ast = QueryFlow::PromQL::Parser.parse(q)
       crystal_ok = true
       crystal_kind = crystal_promql_expr_kind(ast)
     rescue ex
@@ -198,9 +198,9 @@ begin
   end
 
   elapsed_ms = (Time.instant - t0).total_milliseconds.round(1)
-  puts "=> PASS colonnade-promql (#{queries.size} queries, 0 mismatches, #{elapsed_ms}ms)"
+  puts "=> PASS queryflow-promql (#{queries.size} queries, 0 mismatches, #{elapsed_ms}ms)"
 rescue ex
-  puts "=> FAIL colonnade-promql: #{ex.class}: #{ex.message}"
+  puts "=> FAIL queryflow-promql: #{ex.class}: #{ex.message}"
   exit 1
 ensure
   FileUtils.rm_rf(work_dir)

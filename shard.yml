@@ -1,4 +1,4 @@
-name: colonnade-promql
+name: queryflow-promql
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Pure-Crystal PromQL parser, logical/physical query planner, vectorized evaluator,
-  and Prometheus/Grafana HTTP API handler for Colonnade.
+  and Prometheus/Grafana HTTP API handler for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -15,9 +15,9 @@ dependencies:
   promql:
     github: Qard/promql.cr
     branch: main
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main
-  colonnade-functions:
-    github: colonnade-cr/functions
+  queryflow-functions:
+    github: queryflow-cr/functions
     branch: main

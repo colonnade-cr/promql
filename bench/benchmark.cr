@@ -1,5 +1,5 @@
 require "json"
-require "../src/colonnade-promql"
+require "../src/queryflow-promql"
 
 private struct BenchResult
   include JSON::Serializable
@@ -110,7 +110,7 @@ queries = [
 results << run_bench("promql_parse_4k_queries", 4_000_i64, "queries/s", warmup: 2, iterations: 10) do
   1_000.times do
     queries.each do |q|
-      ast = Colonnade::PromQL::Parser.parse(q)
+      ast = QueryFlow::PromQL::Parser.parse(q)
       sink &+= ast.object_id.to_i64
     end
   end
@@ -149,7 +149,7 @@ tid_arr = Array(String).new(10_000)
   end
 end
 
-session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 batch = Arrow::RecordBatch.new(
   metrics_schema,
   [
@@ -164,8 +164,8 @@ batch = Arrow::RecordBatch.new(
 tbl = session.register_batches("otel_metrics", metrics_schema, [batch])
 
 begin
-  engine = Colonnade::PromQL::Engine.new(session)
-  planner = Colonnade::PromQL::LogicalPlanner.new(session)
+  engine = QueryFlow::PromQL::Engine.new(session)
+  planner = QueryFlow::PromQL::LogicalPlanner.new(session)
   start_sec = (base_ns // 1_000_000_000_i64 + 300_i64).to_f64
   end_sec = start_sec + 3600.0
 
@@ -190,4 +190,4 @@ ensure
 end
 
 raise "unreachable" if sink == -1_i64
-print_report(BenchReport.new("colonnade-promql", results), json_mode)
+print_report(BenchReport.new("queryflow-promql", results), json_mode)

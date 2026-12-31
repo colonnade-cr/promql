@@ -49,8 +49,8 @@ private def build_custom_metrics_batch(
 end
 
 private def collect_prom_rows(
-  session : Colonnade::Session,
-  plan : Colonnade::LogicalPlan,
+  session : QueryFlow::Session,
+  plan : QueryFlow::LogicalPlan,
 ) : Array({Int64, String, Float64})
   batches = session.collect(plan)
   out = [] of {Int64, String, Float64}
@@ -78,7 +78,7 @@ private def collect_prom_rows(
 end
 
 private def call_promql_http(
-  handler : Colonnade::PromQL::HttpApiHandler,
+  handler : QueryFlow::PromQL::HttpApiHandler,
   resource : String,
   tenant_id : String? = nil,
   method : String = "GET",
@@ -97,80 +97,80 @@ private def call_promql_http(
   {parsed_res.status, JSON.parse(parsed_res.body)}
 end
 
-describe Colonnade::PromQL do
+describe QueryFlow::PromQL do
   describe "Parser & Durations" do
     it "parses PromQL duration literals and signed offsets" do
-      Colonnade::PromQL.parse_duration_ns("500ms").should eq(500_000_000_i64)
-      Colonnade::PromQL.parse_duration_ns("30s").should eq(30_000_000_000_i64)
-      Colonnade::PromQL.parse_duration_ns("1h30m").should eq(5_400_000_000_000_i64)
-      Colonnade::PromQL.parse_signed_duration_ns("-2m").should eq(-120_000_000_000_i64)
-      Colonnade::PromQL.parse_signed_duration_ns("0s").should eq(0_i64)
+      QueryFlow::PromQL.parse_duration_ns("500ms").should eq(500_000_000_i64)
+      QueryFlow::PromQL.parse_duration_ns("30s").should eq(30_000_000_000_i64)
+      QueryFlow::PromQL.parse_duration_ns("1h30m").should eq(5_400_000_000_000_i64)
+      QueryFlow::PromQL.parse_signed_duration_ns("-2m").should eq(-120_000_000_000_i64)
+      QueryFlow::PromQL.parse_signed_duration_ns("0s").should eq(0_i64)
 
-      expect_raises(Colonnade::PromQL::ParseError) { Colonnade::PromQL.parse_duration_ns("") }
-      expect_raises(Colonnade::PromQL::ParseError) { Colonnade::PromQL.parse_duration_ns("5x") }
+      expect_raises(QueryFlow::PromQL::ParseError) { QueryFlow::PromQL.parse_duration_ns("") }
+      expect_raises(QueryFlow::PromQL::ParseError) { QueryFlow::PromQL.parse_duration_ns("5x") }
     end
 
     it "parses selectors, matchers, range vectors, subqueries, aggregations, and binary ops" do
-      sel = Colonnade::PromQL::Parser.parse(%{http_requests_total{service="api",status!~"5.."} offset 1m @ 1700000100})
-      sel.should be_a(Colonnade::PromQL::VectorSelector)
-      vs = sel.as(Colonnade::PromQL::VectorSelector)
+      sel = QueryFlow::PromQL::Parser.parse(%{http_requests_total{service="api",status!~"5.."} offset 1m @ 1700000100})
+      sel.should be_a(QueryFlow::PromQL::VectorSelector)
+      vs = sel.as(QueryFlow::PromQL::VectorSelector)
       vs.metric_name.should eq("http_requests_total")
       vs.matchers.size.should eq(2)
       vs.offset_ns.should eq(60_000_000_000_i64)
-      vs.at_modifier.kind.should eq(Colonnade::PromQL::AtModifierKind::Timestamp)
+      vs.at_modifier.kind.should eq(QueryFlow::PromQL::AtModifierKind::Timestamp)
 
-      agg = Colonnade::PromQL::Parser.parse(%{sum by (service) (rate(http_requests_total[5m])) * 60})
-      agg.should be_a(Colonnade::PromQL::BinaryExpr)
-      bin = agg.as(Colonnade::PromQL::BinaryExpr)
+      agg = QueryFlow::PromQL::Parser.parse(%{sum by (service) (rate(http_requests_total[5m])) * 60})
+      agg.should be_a(QueryFlow::PromQL::BinaryExpr)
+      bin = agg.as(QueryFlow::PromQL::BinaryExpr)
       bin.op.should eq("*")
-      bin.lhs.should be_a(Colonnade::PromQL::AggregateExpr)
+      bin.lhs.should be_a(QueryFlow::PromQL::AggregateExpr)
 
-      sub = Colonnade::PromQL::Parser.parse(%{max_over_time(rate(m[1m])[5m:30s])})
-      sub.should be_a(Colonnade::PromQL::CallExpr)
-      sub.as(Colonnade::PromQL::CallExpr).args[0].should be_a(Colonnade::PromQL::SubqueryExpr)
+      sub = QueryFlow::PromQL::Parser.parse(%{max_over_time(rate(m[1m])[5m:30s])})
+      sub.should be_a(QueryFlow::PromQL::CallExpr)
+      sub.as(QueryFlow::PromQL::CallExpr).args[0].should be_a(QueryFlow::PromQL::SubqueryExpr)
 
-      sub_default = Colonnade::PromQL.parse(%{max_over_time(rate(m[1m])[5m:])})
-      sub_default.should be_a(Colonnade::PromQL::CallExpr)
-      sub_default_arg = sub_default.as(Colonnade::PromQL::CallExpr).args[0].as(Colonnade::PromQL::SubqueryExpr)
+      sub_default = QueryFlow::PromQL.parse(%{max_over_time(rate(m[1m])[5m:])})
+      sub_default.should be_a(QueryFlow::PromQL::CallExpr)
+      sub_default_arg = sub_default.as(QueryFlow::PromQL::CallExpr).args[0].as(QueryFlow::PromQL::SubqueryExpr)
       sub_default_arg.step_ns.should be_nil
 
       # Unary negation / plus & numeric literal folding (matching promql-parser)
-      neg_vec = Colonnade::PromQL::Parser.parse("-http_requests_total")
-      neg_vec.should be_a(Colonnade::PromQL::UnaryExpr)
-      neg_vec.as(Colonnade::PromQL::UnaryExpr).op.should eq("-")
-      neg_vec.as(Colonnade::PromQL::UnaryExpr).expr.should be_a(Colonnade::PromQL::VectorSelector)
+      neg_vec = QueryFlow::PromQL::Parser.parse("-http_requests_total")
+      neg_vec.should be_a(QueryFlow::PromQL::UnaryExpr)
+      neg_vec.as(QueryFlow::PromQL::UnaryExpr).op.should eq("-")
+      neg_vec.as(QueryFlow::PromQL::UnaryExpr).expr.should be_a(QueryFlow::PromQL::VectorSelector)
 
-      pos_vec = Colonnade::PromQL::Parser.parse("+http_requests_total")
-      pos_vec.should be_a(Colonnade::PromQL::VectorSelector)
+      pos_vec = QueryFlow::PromQL::Parser.parse("+http_requests_total")
+      pos_vec.should be_a(QueryFlow::PromQL::VectorSelector)
 
-      neg_num = Colonnade::PromQL::Parser.parse("-42.5")
-      neg_num.should be_a(Colonnade::PromQL::NumberLit)
-      neg_num.as(Colonnade::PromQL::NumberLit).value.should eq(-42.5)
+      neg_num = QueryFlow::PromQL::Parser.parse("-42.5")
+      neg_num.should be_a(QueryFlow::PromQL::NumberLit)
+      neg_num.as(QueryFlow::PromQL::NumberLit).value.should eq(-42.5)
 
-      neg_pow = Colonnade::PromQL::Parser.parse("-a ^ b")
-      neg_pow.should be_a(Colonnade::PromQL::UnaryExpr)
-      neg_pow.as(Colonnade::PromQL::UnaryExpr).expr.should be_a(Colonnade::PromQL::BinaryExpr)
+      neg_pow = QueryFlow::PromQL::Parser.parse("-a ^ b")
+      neg_pow.should be_a(QueryFlow::PromQL::UnaryExpr)
+      neg_pow.as(QueryFlow::PromQL::UnaryExpr).expr.should be_a(QueryFlow::PromQL::BinaryExpr)
 
       # String literals & label_replace / label_join function arguments
-      str_lit = Colonnade::PromQL::Parser.parse(%("hello\\nworld"))
-      str_lit.should be_a(Colonnade::PromQL::StringLit)
-      str_lit.as(Colonnade::PromQL::StringLit).value.should eq("hello\nworld")
+      str_lit = QueryFlow::PromQL::Parser.parse(%("hello\\nworld"))
+      str_lit.should be_a(QueryFlow::PromQL::StringLit)
+      str_lit.as(QueryFlow::PromQL::StringLit).value.should eq("hello\nworld")
 
-      lr = Colonnade::PromQL::Parser.parse(%(label_replace(up, "host", "$1", "instance", "(.*):.*")))
-      lr.should be_a(Colonnade::PromQL::CallExpr)
-      lr_call = lr.as(Colonnade::PromQL::CallExpr)
+      lr = QueryFlow::PromQL::Parser.parse(%(label_replace(up, "host", "$1", "instance", "(.*):.*")))
+      lr.should be_a(QueryFlow::PromQL::CallExpr)
+      lr_call = lr.as(QueryFlow::PromQL::CallExpr)
       lr_call.func.should eq("label_replace")
       lr_call.args.size.should eq(5)
-      lr_call.args[1].as(Colonnade::PromQL::StringLit).value.should eq("host")
-      lr_call.args[4].as(Colonnade::PromQL::StringLit).value.should eq("(.*):.*")
+      lr_call.args[1].as(QueryFlow::PromQL::StringLit).value.should eq("host")
+      lr_call.args[4].as(QueryFlow::PromQL::StringLit).value.should eq("(.*):.*")
 
-      expect_raises(Colonnade::PromQL::ParseError) { Colonnade::PromQL::Parser.parse("sum(") }
-      expect_raises(Colonnade::PromQL::ParseError) { Colonnade::PromQL::Parser.parse("a b") }
-      expect_raises(Colonnade::PromQL::ParseError) { Colonnade::PromQL::Parser.parse(%("unterminated)) }
+      expect_raises(QueryFlow::PromQL::ParseError) { QueryFlow::PromQL::Parser.parse("sum(") }
+      expect_raises(QueryFlow::PromQL::ParseError) { QueryFlow::PromQL::Parser.parse("a b") }
+      expect_raises(QueryFlow::PromQL::ParseError) { QueryFlow::PromQL::Parser.parse(%("unterminated)) }
     end
   end
 
-  describe Colonnade::PromQL::Engine do
+  describe QueryFlow::PromQL::Engine do
     it "evaluates instant & range queries on default OTel schema with tenant isolation" do
       with_checked_pool do |pool|
         base_s = 1_700_000_000_i64
@@ -183,11 +183,11 @@ describe Colonnade::PromQL do
           {base_ns + 60_000_000_000_i64, "api", "http_requests_total", 9999.0, %({"env":"prod","instance":"a"}), "other"},
         ]
 
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         batch = build_otel_metrics_batch(rows, pool)
         tbl = session.register_batches("otel_metrics", OTEL_METRICS_SCHEMA, [batch])
         begin
-          engine = Colonnade::PromQL::Engine.new(session)
+          engine = QueryFlow::PromQL::Engine.new(session)
           eval_t = (base_s + 60_i64).to_f64
 
           rate_samples = engine.query_instant(%{sum by (service_name) (rate(http_requests_total{env="prod"}[5m]))}, eval_t, tenant_id: "acme")
@@ -251,11 +251,11 @@ describe Colonnade::PromQL do
           {base_ms + 60_000_i64, "cpu_temp", 99.0, %({"rack":"r9"}), "us-east", "org2"},
         ]
 
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         batch = build_custom_metrics_batch(rows, pool)
         tbl = session.register_batches("sensor_readings", CUSTOM_METRICS_SCHEMA, [batch])
         begin
-          schema = Colonnade::PromQL::MetricTableSchema.new(
+          schema = QueryFlow::PromQL::MetricTableSchema.new(
             table_name: "sensor_readings",
             metric_name_column: "sensor",
             timestamp_column: "ts_ms",
@@ -265,7 +265,7 @@ describe Colonnade::PromQL do
             label_columns: ["region"],
             timestamp_unit: Arrow::TimeUnit::Millisecond,
           )
-          engine = Colonnade::PromQL::Engine.new(session, table_schema: schema)
+          engine = QueryFlow::PromQL::Engine.new(session, table_schema: schema)
           eval_t = (base_s + 60_i64).to_f64
 
           avg_res = engine.query_instant(%{avg_over_time(cpu_temp{region="us-east"}[5m])}, eval_t, tenant_id: "org1")
@@ -286,8 +286,8 @@ describe Colonnade::PromQL do
     end
   end
 
-  describe Colonnade::PromQL::LogicalPlanner do
-    it "compiles PromQL to Colonnade LogicalPlan trees with EXPLAIN, Optimizer, and Session#collect on OTel schema" do
+  describe QueryFlow::PromQL::LogicalPlanner do
+    it "compiles PromQL to QueryFlow LogicalPlan trees with EXPLAIN, Optimizer, and Session#collect on OTel schema" do
       with_checked_pool do |pool|
         base_s = 1_700_000_000_i64
         base_ns = base_s * 1_000_000_000_i64
@@ -312,11 +312,11 @@ describe Colonnade::PromQL do
           {base_ns + 60_000_000_000_i64, "api", "latency_bucket", 10.0, %({"le":"+Inf"}), "acme"},
         ]
 
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         batch = build_otel_metrics_batch(rows, pool)
         tbl = session.register_batches("otel_metrics", OTEL_METRICS_SCHEMA, [batch])
         begin
-          planner = Colonnade::PromQL::LogicalPlanner.new(session)
+          planner = QueryFlow::PromQL::LogicalPlanner.new(session)
 
           # 1. Pushable aggregation + scalar arithmetic: verify EXPLAIN shows Projection -> Aggregate -> PromEval -> Filter -> TableScan
           agg_plan = planner.plan(%{sum by (service_name) (rate(http_requests_total[5m])) * 60}, eval_t, tenant_id: "acme")
@@ -434,11 +434,11 @@ describe Colonnade::PromQL do
           {base_ms + 60_000_i64, "disk_iops", 900.0, %({"disk":"nvme2"}), "eu-central", "t2"},
         ]
 
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         batch = build_custom_metrics_batch(rows, pool)
         tbl = session.register_batches("sensor_readings", CUSTOM_METRICS_SCHEMA, [batch])
         begin
-          schema = Colonnade::PromQL::MetricTableSchema.new(
+          schema = QueryFlow::PromQL::MetricTableSchema.new(
             table_name: "sensor_readings",
             metric_name_column: "sensor",
             timestamp_column: "ts_ms",
@@ -448,7 +448,7 @@ describe Colonnade::PromQL do
             label_columns: ["region"],
             timestamp_unit: Arrow::TimeUnit::Millisecond,
           )
-          planner = Colonnade::PromQL::LogicalPlanner.new(session, table_schema: schema)
+          planner = QueryFlow::PromQL::LogicalPlanner.new(session, table_schema: schema)
           plan = planner.plan(%{sum by (region) (disk_iops{region="us-west"})}, (base_s + 60_i64).to_f64, tenant_id: "t1")
           plan.explain.should contain("TableScan: sensor_readings")
           plan.explain.should contain("Aggregate:")
@@ -464,7 +464,7 @@ describe Colonnade::PromQL do
     end
   end
 
-  describe Colonnade::PromQL::HttpApiHandler do
+  describe QueryFlow::PromQL::HttpApiHandler do
     it "serves /api/v1/query, /api/v1/query_range, /api/v1/labels, /api/v1/label/:name/values, /api/v1/series, /api/v1/metadata" do
       with_checked_pool do |pool|
         base_s = 1_700_000_000_i64
@@ -474,12 +474,12 @@ describe Colonnade::PromQL do
           {base_ns + 60_000_000_000_i64, "api", "req_total", 70.0, %({"env":"prod"}), "acme"},
         ]
 
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
         batch = build_otel_metrics_batch(rows, pool)
         tbl = session.register_batches("otel_metrics", OTEL_METRICS_SCHEMA, [batch])
         begin
-          engine = Colonnade::PromQL::Engine.new(session)
-          handler = Colonnade::PromQL::HttpApiHandler.new(engine, max_body_bytes: 128_i64)
+          engine = QueryFlow::PromQL::Engine.new(session)
+          handler = QueryFlow::PromQL::HttpApiHandler.new(engine, max_body_bytes: 128_i64)
 
           # Instant query
           st, body = call_promql_http(handler, "/api/v1/query?query=rate(req_total[5m])&time=#{base_s + 60}", tenant_id: "acme")
