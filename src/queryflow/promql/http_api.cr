@@ -109,6 +109,7 @@ module QueryFlow
         true
       end
 
+      # Handles `GET /api/v1/metadata`, returning Prometheus metric family metadata JSON.
       private def handle_metadata(
         req : HTTP::Request,
         res : HTTP::Server::Response,
@@ -152,6 +153,7 @@ module QueryFlow
         end
       end
 
+      # Handles `GET|POST /api/v1/query`, evaluating an instant PromQL query and writing a vector JSON response.
       private def handle_query(
         req : HTTP::Request,
         res : HTTP::Server::Response,
@@ -191,6 +193,7 @@ module QueryFlow
         end
       end
 
+      # Handles `GET|POST /api/v1/query_range`, evaluating a range PromQL query and writing a matrix JSON response.
       private def handle_query_range(
         req : HTTP::Request,
         res : HTTP::Server::Response,
@@ -236,6 +239,7 @@ module QueryFlow
         end
       end
 
+      # Reads at most `max_bytes` from `io`, raising `PayloadTooLargeError` if the limit is exceeded.
       private def read_bounded(io : IO, max_bytes : Int64) : Bytes
         out = IO::Memory.new
         buf = uninitialized UInt8[16_384]
@@ -252,6 +256,7 @@ module QueryFlow
         out.to_slice
       end
 
+      # Merges URL query parameters with `application/x-www-form-urlencoded` `POST` body parameters.
       private def extract_params(req : HTTP::Request) : URI::Params
         params = req.query_params.dup
         if req.method == "POST"
@@ -266,6 +271,7 @@ module QueryFlow
         params
       end
 
+      # Parses a Prometheus timestamp parameter (Unix float seconds or RFC 3339 string) into Unix seconds.
       private def parse_prom_time(raw : String?) : Float64?
         return nil unless raw
         trimmed = raw.strip
@@ -276,6 +282,7 @@ module QueryFlow
         raise ArgumentError.new("Invalid timestamp: #{raw.inspect}")
       end
 
+      # Parses a Prometheus step parameter (float seconds or PromQL duration literal) into seconds.
       private def parse_prom_step(raw : String?) : Float64?
         return nil unless raw
         trimmed = raw.strip
@@ -284,6 +291,7 @@ module QueryFlow
         PromQL.parse_duration_ns(trimmed).to_f64 / 1_000_000_000.0
       end
 
+      # Formats a `Float64` sample value according to Prometheus JSON wire conventions (`"NaN"`, `"+Inf"`, `"-Inf"`, or decimal string).
       private def format_prom_value(v : Float64) : String
         return "NaN" if v.nan?
         return v > 0 ? "+Inf" : "-Inf" if v.infinite?
@@ -295,6 +303,7 @@ module QueryFlow
         end
       end
 
+      # Writes a `200 OK` Prometheus JSON envelope with `"status": "success"` and yielded `"data"`.
       private def write_success(res : HTTP::Server::Response, & : JSON::Builder ->) : Nil
         res.status = HTTP::Status::OK
         res.content_type = "application/json"
@@ -308,6 +317,7 @@ module QueryFlow
         end
       end
 
+      # Writes an error Prometheus JSON envelope with `status`, `error_type`, and `msg`.
       private def write_error(res : HTTP::Server::Response, status : HTTP::Status, error_type : String, msg : String) : Nil
         res.status = status
         res.content_type = "application/json"
