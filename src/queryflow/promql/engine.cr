@@ -10,17 +10,25 @@ module QueryFlow
     module Evaluator
       extend self
 
+      # Sorted per-series sample cache with lazy prefix sums for $O(1)$ range
+      # increase and sum queries.
       # :nodoc:
       class CachedSeries
+        # Full Prometheus label set for this time series.
         getter labels : Hash(String, String)
+        # Sorted sample timestamps in epoch nanoseconds.
         getter timestamps : Array(Int64)
+        # Sample values aligned positionally with `#timestamps`.
         getter values : Array(Float64)
+        # Returns `true` if any sample value is `NaN` or infinite.
         getter? has_non_finite : Bool
+        # Returns `true` if any consecutive sample decreases (counter reset).
         getter? has_reset : Bool
         @prefix_inc : Array(Float64)? = nil
         @prefix_sum : Array(Float64)? = nil
         @labels_without_name : Hash(String, String)? = nil
 
+        # Creates a `CachedSeries` from `{timestamp_ns, value}` tuples, sorting by timestamp if needed.
         def initialize(@labels : Hash(String, String), pts : Array({Int64, Float64}))
           n = pts.size
           sorted = true
@@ -53,6 +61,7 @@ module QueryFlow
           @has_reset = reset
         end
 
+        # Creates a `CachedSeries` directly from parallel `timestamps` and `values` arrays, sorting if `is_sorted` is `false`.
         def initialize(
           @labels : Hash(String, String),
           @timestamps : Array(Int64),
@@ -89,6 +98,7 @@ module QueryFlow
           end
         end
 
+        # Returns a cached copy of `#labels` with `__name__` removed.
         def labels_without_name : Hash(String, String)
           if cached = @labels_without_name
             return cached
@@ -146,6 +156,7 @@ module QueryFlow
           left == 0 ? psum.unsafe_fetch(right - 1) : (psum.unsafe_fetch(right - 1) - psum.unsafe_fetch(left - 1))
         end
 
+        # Lazily computes cumulative counter-reset-adjusted increases across `#values`.
         private def build_prefix_inc : Array(Float64)
           n = @values.size
           arr = Array(Float64).new(n)
@@ -163,6 +174,7 @@ module QueryFlow
           arr
         end
 
+        # Lazily computes inclusive prefix sums across `#values`.
         private def build_prefix_sum : Array(Float64)
           n = @values.size
           arr = Array(Float64).new(n)
@@ -177,13 +189,20 @@ module QueryFlow
         end
       end
 
+      # Amortized $O(1)$ sliding-window index cursor with an optional monotonic
+      # deque for `min_over_time` and `max_over_time`.
       # :nodoc:
       class WindowCursor
+        # Inclusive left sample index of the current sliding window.
         property left : Int32 = 0
+        # Exclusive right sample index of the current sliding window.
         property right : Int32 = 0
+        # Last evaluation timestamp in nanoseconds (used to detect non-monotonic resets).
         property last_eval_ns : Int64 = Int64::MIN
+        # Monotonic index deque tracking current window minima or maxima.
         getter deque = Deque(Int32).new
 
+        # Resets window bounds and clears the monotonic deque.
         def reset : Nil
           @left = 0
           @right = 0
@@ -239,15 +258,24 @@ module QueryFlow
         end
       end
 
+      # Per-query evaluation context holding prefetched selector series and
+      # reusable sliding-window cursors across evaluation steps.
       # :nodoc:
       class RangeEvalContext
+        # Map from canonical selector cache key to prefetched `CachedSeries`.
         getter selector_data : Hash(String, Array(CachedSeries))
+        # Outer query start timestamp in epoch nanoseconds (used by `@ start()`).
         getter query_start_ns : Int64
+        # Outer query end timestamp in epoch nanoseconds (used by `@ end()`).
         getter query_end_ns : Int64
+        # Instant-vector lookback delta in nanoseconds.
         getter lookback_ns : Int64
+        # Per-selector-node instant-vector cursor arrays and last evaluation timestamps.
         getter vector_cursors = {} of UInt64 => {Array(Int32), Int64}
+        # Per-call-node matrix sliding-window cursor arrays.
         getter matrix_cursors = {} of UInt64 => Array(WindowCursor)
 
+        # Creates a `RangeEvalContext` over prefetched `selector_data` and query time bounds.
         def initialize(
           @selector_data : Hash(String, Array(CachedSeries)),
           @query_start_ns : Int64 = 0_i64,
@@ -256,14 +284,17 @@ module QueryFlow
         )
         end
 
+        # Returns a new context sharing `#selector_data` with independent cursor state for subqueries.
         def fork_cursors : RangeEvalContext
           RangeEvalContext.new(@selector_data, @query_start_ns, @query_end_ns, @lookback_ns)
         end
 
+        # Returns the prefetched `CachedSeries` array for `sel_key`, or an empty array.
         def series_for(sel_key : String) : Array(CachedSeries)
           @selector_data[sel_key]? || [] of CachedSeries
         end
 
+        # Returns or initializes the per-series cursor index array for `node_id`, resetting if `eval_ns` moves backwards.
         def vector_cursor_array(node_id : UInt64, count : Int32, eval_ns : Int64) : Array(Int32)
           if entry = @vector_cursors[node_id]?
             arr, last_ts = entry
@@ -279,11 +310,13 @@ module QueryFlow
           end
         end
 
+        # Returns or initializes the per-series `WindowCursor` array for range call `node_id`.
         def matrix_cursor_array(node_id : UInt64, count : Int32) : Array(WindowCursor)
           @matrix_cursors[node_id] ||= Array(WindowCursor).new(count) { WindowCursor.new }
         end
       end
 
+      # Builds a deterministic cache key from `selector`'s metric name and sorted matchers.
       # :nodoc:
       def selector_cache_key(selector : VectorSelector) : String
         String.build do |io|
@@ -295,6 +328,7 @@ module QueryFlow
         end
       end
 
+      # Recursively walks `expr` and records the widest required `[start_ns, end_ns]` fetch window for every unique selector.
       # :nodoc:
       def collect_selectors(
         expr : Expr,
@@ -347,6 +381,7 @@ module QueryFlow
         end
       end
 
+      # Evaluates a PromQL AST `expr` at `eval_ns` (`eval_sec`) against prefetched data in `ctx`.
       # :nodoc:
       def eval_expr(
         expr : Expr,
@@ -481,6 +516,7 @@ module QueryFlow
         lbls
       end
 
+      # Reads a numeric sample value at `row` from `col` coerced to `Float64`.
       # :nodoc:
       def read_numeric_value(col : Arrow::ColumnArray, row : Int32) : Float64
         case col
@@ -497,6 +533,7 @@ module QueryFlow
         end
       end
 
+      # Reads a sample timestamp at `row` from `col` converted to epoch nanoseconds via `table_schema`.
       # :nodoc:
       def read_timestamp_ns(col : Arrow::ColumnArray, row : Int32, table_schema : MetricTableSchema) : Int64
         raw = case col
@@ -509,6 +546,7 @@ module QueryFlow
         table_schema.table_ts_to_ns(raw)
       end
 
+      # Yields each active physical row index in `batch`, honoring any selection vector.
       # :nodoc:
       def each_logical_row(batch : Arrow::RecordBatch, & : Int32 ->) : Nil
         if sel = batch.selection
@@ -519,6 +557,7 @@ module QueryFlow
         end
       end
 
+      # Computes effective `[start_ns, end_ns]` bounds after applying PromQL `offset` and `@` modifiers.
       private def resolve_window_bounds(
         cur_start_ns : Int64,
         cur_end_ns : Int64,
@@ -535,6 +574,7 @@ module QueryFlow
         end
       end
 
+      # Merges `[win_start, win_end]` into the accumulated fetch bounds for `selector` in `collected`.
       private def record_selector_window(
         selector : VectorSelector,
         win_start : Int64,
@@ -549,6 +589,7 @@ module QueryFlow
         end
       end
 
+      # Applies PromQL `@` and `offset` modifiers to `eval_ns` using query bounds from `ctx`.
       # :nodoc:
       def apply_time_modifiers(
         eval_ns : Int64,
@@ -559,6 +600,7 @@ module QueryFlow
         at_mod.resolve(eval_ns, ctx.query_start_ns, ctx.query_end_ns) - offset_ns
       end
 
+      # Evaluates a PromQL `SubqueryExpr` across its stepped range window into `CachedSeries` entries.
       private def eval_subquery(
         sub : SubqueryExpr,
         eval_ns : Int64,
@@ -598,6 +640,7 @@ module QueryFlow
         {result, eff_eval_ns}
       end
 
+      # Evaluates a range-vector function call over either a `MatrixSelector` or `SubqueryExpr`.
       private def eval_range_call(
         expr : CallExpr,
         range_arg : Expr,
@@ -660,6 +703,7 @@ module QueryFlow
         end
       end
 
+      # Computes a single PromQL range function (`rate`, `irate`, `increase`, `*_over_time`, `deriv`, `predict_linear`, etc.) over `[left, right)`.
       # :nodoc:
       def compute_range_value(
         func : String,
@@ -839,6 +883,7 @@ module QueryFlow
         end
       end
 
+      # Computes the linearly interpolated PromQL quantile `q` (in `[0, 1]`) over `vals`.
       private def compute_quantile(q : Float64, vals : Array(Float64)) : Float64
         return Float64::NAN if q.nan?
         return -Float64::INFINITY if q < 0.0
@@ -855,6 +900,7 @@ module QueryFlow
         clean[lo] + frac * (clean[hi] - clean[lo])
       end
 
+      # Rounds `v` to the nearest multiple of `to_nearest` using Prometheus tie-breaking semantics.
       private def round_promql(v : Float64, to_nearest : Float64) : Float64
         return v if v.nan? || v.infinite?
         return Float64::NAN if to_nearest.nan?
@@ -868,6 +914,7 @@ module QueryFlow
         end
       end
 
+      # Extracts unambiguous `=` label matchers from `sel` for `absent` / `absent_over_time` output labels.
       private def extract_absent_labels(sel : VectorSelector) : Hash(String, String)
         name_counts = {} of String => Int32
         sel.matchers.each do |m|
@@ -884,6 +931,7 @@ module QueryFlow
         lbls
       end
 
+      # Evaluates `arg` and extracts its scalar `Float64` value, raising `ParseError` if empty.
       private def eval_scalar_arg(
         arg : Expr,
         eval_ns : Int64,
@@ -897,6 +945,7 @@ module QueryFlow
         vec[0].value
       end
 
+      # Applies a scalar transform block to every sample in `vec`, stripping `__name__` from output labels.
       private def map_instant_vector(
         vec : Array(InstantSample),
         eval_sec : Float64,
@@ -911,6 +960,7 @@ module QueryFlow
         out
       end
 
+      # Dispatches a PromQL `CallExpr` to the appropriate range, math, sorting, label, or histogram function.
       private def eval_call(
         expr : CallExpr,
         eval_ns : Int64,
@@ -1237,6 +1287,7 @@ module QueryFlow
         end
       end
 
+      # Evaluates a PromQL `AggregateExpr` (`sum`, `avg`, `min`, `max`, `count`, `group`, `stddev`, `stdvar`, `quantile`, `topk`, `bottomk`).
       private def eval_aggregate(
         expr : AggregateExpr,
         eval_ns : Int64,
@@ -1367,6 +1418,7 @@ module QueryFlow
         out
       end
 
+      # Extracts the string value from a `StringLit` argument, raising `ParseError` otherwise.
       private def extract_string_arg(arg : Expr, desc : String) : String
         unless arg.is_a?(StringLit)
           raise ParseError.new("#{desc} must be a string literal")
@@ -1374,6 +1426,7 @@ module QueryFlow
         arg.value
       end
 
+      # Expands `$1`, `${1}`, `$name`, `${name}`, and `$$` backreferences in a `label_replace` template.
       private def expand_regex_replacement(template : String, match : Regex::MatchData) : String
         return template unless template.includes?('$')
         String.build(template.bytesize) do |io|
@@ -1444,6 +1497,7 @@ module QueryFlow
         end
       end
 
+      # Evaluates a PromQL `BinaryExpr` covering scalar-scalar, vector-scalar, set (`and`/`or`/`unless`), and vector-vector matching.
       private def eval_binary(
         expr : BinaryExpr,
         eval_ns : Int64,
@@ -1573,6 +1627,7 @@ module QueryFlow
         results
       end
 
+      # Computes the vector-matching join key for `labels` under `on(...)` or `ignoring(...)` rules.
       private def vector_match_key(labels : Hash(String, String), matching : VectorMatching) : String
         String.build do |io|
           if matching.on?
@@ -1592,6 +1647,7 @@ module QueryFlow
         end
       end
 
+      # Constructs output labels for a matched binary pair according to `matching` cardinality and `include_labels`.
       private def build_binary_result_labels(
         lhs : Hash(String, String),
         rhs : Hash(String, String),
@@ -1638,10 +1694,12 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `op` is a PromQL comparison operator (`==`, `!=`, `<`, `<=`, `>`, `>=`).
       private def comparison_op?(op : String) : Bool
         op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
       end
 
+      # Compares `a` and `b` using the PromQL comparison operator `op`.
       private def compare_values(op : String, a : Float64, b : Float64) : Bool
         case op
         when "==" then a == b
@@ -1654,6 +1712,7 @@ module QueryFlow
         end
       end
 
+      # Applies a PromQL arithmetic or comparison binary operator `op` to `(a, b)`, respecting `return_bool`.
       private def apply_binary(op : String, a : Float64, b : Float64, return_bool : Bool = false) : Float64?
         case op
         when "+" then a + b
@@ -1810,6 +1869,7 @@ module QueryFlow
         by_key.values.map { |(lbls, vals)| RangeSeries.new(lbls, vals) }
       end
 
+      # Fast-path fused evaluator for ungrouped `agg(range_func(metric[W]))` range queries that avoids per-step hash maps.
       private def try_eval_fused_agg_range(
         ast : Expr,
         ctx : Evaluator::RangeEvalContext,
@@ -2080,19 +2140,28 @@ module QueryFlow
         end
       end
 
+      # Mutable per-series sample accumulator built during table scans and finalized into `Evaluator::CachedSeries`.
       private class SeriesAccum
+        # Prometheus label set identifying this accumulated time series.
         getter labels : Hash(String, String)
+        # Accumulated sample timestamps in epoch nanoseconds.
         getter timestamps : Array(Int64)
+        # Accumulated sample values aligned with `#timestamps`.
         getter values : Array(Float64)
+        # Whether timestamps have remained monotonically non-decreasing.
         property? sorted : Bool = true
+        # Whether any pushed value was `NaN` or infinite.
         property? has_non_finite : Bool = false
+        # Whether any consecutive value decreased (indicating a counter reset).
         property? has_reset : Bool = false
 
+        # Creates a `SeriesAccum` for `labels` with `initial_capacity` preallocated slots.
         def initialize(@labels : Hash(String, String), initial_capacity : Int32 = 64)
           @timestamps = Array(Int64).new(initial_capacity)
           @values = Array(Float64).new(initial_capacity)
         end
 
+        # Appends a `(ts_ns, val)` sample while tracking sortedness, non-finite values, and counter resets.
         @[AlwaysInline]
         def push(ts_ns : Int64, val : Float64) : Nil
           sz = @timestamps.size
@@ -2110,6 +2179,7 @@ module QueryFlow
           @values << val
         end
 
+        # Finalizes this accumulator into an immutable `Evaluator::CachedSeries`.
         def to_cached_series : Evaluator::CachedSeries
           Evaluator::CachedSeries.new(
             @labels,
@@ -2122,6 +2192,7 @@ module QueryFlow
         end
       end
 
+      # Fast `memcmp`-based equality check for two `Bytes` slices.
       @[AlwaysInline]
       private def bytes_eq?(a : Bytes, b : Bytes) : Bool
         len = a.size
@@ -2130,6 +2201,7 @@ module QueryFlow
         LibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), len.to_u64) == 0
       end
 
+      # Returns the nanosecond scaling multiplier for an `Arrow::TimeUnit`.
       private def ts_unit_multiplier(unit : Arrow::TimeUnit) : Int64
         case unit
         when Arrow::TimeUnit::Second      then 1_000_000_000_i64
@@ -2139,6 +2211,7 @@ module QueryFlow
         end
       end
 
+      # Collects and prefetches every unique selector in `ast` over `[start_ns, end_ns]` into a `RangeEvalContext`.
       private def prefetch_selectors(
         ast : Expr,
         start_ns : Int64,
@@ -2158,6 +2231,7 @@ module QueryFlow
         Evaluator::RangeEvalContext.new(selector_data, start_ns, end_ns, @lookback_ns)
       end
 
+      # Executes `sql` via `@query_runner` if configured, otherwise via `@session.execute_stream`.
       private def execute_sql_stream(
         sql : String,
         tenant_id : String?,
@@ -2170,6 +2244,7 @@ module QueryFlow
         end
       end
 
+      # Resolves a 1-, 2-, or 3-part `table_name` to its registered `TableProvider`, or `nil` if not found.
       private def lookup_table_provider(table_name : String) : TableProvider?
         parts = table_name.split('.')
         if parts.size == 1
@@ -2189,10 +2264,12 @@ module QueryFlow
         end
       end
 
+      # Returns the `Arrow::Schema` for `table_name`, or `nil` if the table is not registered locally.
       private def lookup_table_schema(table_name : String) : Arrow::Schema?
         lookup_table_provider(table_name).try(&.schema)
       end
 
+      # Extracts the exact `__name__` metric name from `selector` or its equality matchers.
       private def extract_metric_name(selector : VectorSelector) : String
         return selector.metric_name unless selector.metric_name.empty?
         selector.matchers.each do |m|
@@ -2201,6 +2278,7 @@ module QueryFlow
         ""
       end
 
+      # Builds a complete list of `Matcher`s (including `__name__=`) for querying `@series_store`.
       private def build_index_matchers(selector : VectorSelector) : Array(Matcher)
         list = Array(Matcher).new(selector.matchers.size + (selector.metric_name.empty? ? 0 : 1))
         unless selector.metric_name.empty?
@@ -2210,6 +2288,7 @@ module QueryFlow
         list
       end
 
+      # Reads a 64-bit `series_id` from a `UInt64Array` or `Int64Array` column at `row`.
       private def read_series_id(col : Arrow::ColumnArray, row : Int32) : UInt64
         case col
         when Arrow::UInt64Array
@@ -2221,6 +2300,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if JSON attribute `key` contains only characters safe to embed in a SQL `LIKE` prefilter.
       private def safe_json_key_for_like?(key : String) : Bool
         return false if key.empty?
         key.each_char do |c|
@@ -2229,6 +2309,7 @@ module QueryFlow
         true
       end
 
+      # Returns `true` if JSON attribute `val` contains only characters safe to embed in a SQL `LIKE` prefilter.
       private def safe_json_val_for_like?(val : String) : Bool
         return false if val.empty?
         return false if val.includes?('.') && val.to_f64?
@@ -2238,6 +2319,7 @@ module QueryFlow
         true
       end
 
+      # Appends coarse SQL `LIKE` prefilter clauses on `attrs_col_sql` for exact JSON attribute matchers.
       private def push_exact_attr_like_clauses(
         where_clauses : Array(String),
         selector : VectorSelector,
@@ -2256,11 +2338,13 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `schema` is non-nil and contains a field named `name`.
       private def schema_has_col?(schema : Arrow::Schema?, name : String) : Bool
         return false unless schema
         !schema.index_of?(name).nil?
       end
 
+      # Returns the `Arrow::Field` named `name` from `schema`, or `nil` if absent.
       private def schema_field(schema : Arrow::Schema?, name : String) : Arrow::Field?
         return nil unless schema
         if idx = schema.index_of?(name)
@@ -2452,6 +2536,7 @@ module QueryFlow
         cached
       end
 
+      # Zero-SQL fast path scanning an in-memory `MemoryTable` directly into `Array(Evaluator::CachedSeries)`.
       private def scan_memory_table_cached_series(
         table : MemoryTable,
         m_schema : Arrow::Schema,
@@ -2525,6 +2610,7 @@ module QueryFlow
         cached
       end
 
+      # Filters and groups rows from a single metrics `RecordBatch` into `accum_list`, with a specialized tight loop for Int64/Float64 batches.
       private def consume_metrics_batch(
         batch : Arrow::RecordBatch,
         resolved : MetricTableSchema,
@@ -2847,6 +2933,7 @@ module QueryFlow
         end
       end
 
+      # Queries a normalized `datapoints JOIN series` table pair for samples matching `selector` within `[start_ns, end_ns]`.
       private def fetch_normalized_selector_series(
         series_table : String,
         selector : VectorSelector,
@@ -2954,6 +3041,7 @@ module QueryFlow
         result
       end
 
+      # Scans distinct series label maps from `@series_table` or `@metrics_table` when no `SeriesIndex` is attached.
       private def fetch_all_series_labels(
         tenant_id : String? = nil,
         cancel : CancellationToken = CancellationToken.new,
@@ -3053,6 +3141,7 @@ module QueryFlow
         seen.values
       end
 
+      # Escapes single quotes in `s` for safe inclusion in a SQL string literal.
       private def escape_sql(s : String) : String
         s.gsub('\'', "''")
       end

@@ -262,6 +262,7 @@ module QueryFlow
         @input_execs.each { |child| child.describe(io, indent + 1) }
       end
 
+      # Executes a child selector scan plan and groups matching samples into sorted `CachedSeries` entries.
       private def scan_selector_input(
         input_exec : ::QueryFlow::ExecutionPlan,
         binding : SelectorBinding,
@@ -349,6 +350,7 @@ module QueryFlow
         cached_list
       end
 
+      # Evaluates `@expr` across the instant or range timestamps and materializes the result into a `PROMQL_SCHEMA` batch.
       private def evaluate_to_batch(
         ctx : Evaluator::RangeEvalContext,
         context : TaskContext,
@@ -389,6 +391,7 @@ module QueryFlow
         end
       end
 
+      # Appends evaluated `InstantSample`s for `eval_ns` into the columnar builder arrays, applying any label rewrite.
       private def append_samples(
         samples : Array(InstantSample),
         eval_ns : Int64,
@@ -412,14 +415,18 @@ module QueryFlow
         end
       end
 
+      # Single-batch `RecordBatchStream` emitting the materialized `PromEvalExec` result followed by `Watermark::MAX` and `EndOfStream`.
       private class PromEvalStream < RecordBatchStream
+        # Output `PROMQL_SCHEMA` of this stream.
         getter schema : Arrow::Schema
         @batch : Arrow::RecordBatch?
         @state = 0
 
+        # Creates a stream yielding the optional precomputed `batch` with `schema`.
         def initialize(@schema : Arrow::Schema, @batch : Arrow::RecordBatch?)
         end
 
+        # Returns the materialized batch, then `Watermark::MAX`, then `EndOfStream`.
         def next_message : StreamMessage
           case @state
           when 0
@@ -439,6 +446,7 @@ module QueryFlow
           end
         end
 
+        # Releases any unconsumed batch and transitions the stream to the closed state.
         def close : Nil
           if b = @batch
             @batch = nil
@@ -468,6 +476,7 @@ module QueryFlow
     # batches.each(&.release)
     # ```
     class LogicalPlanner
+      # Maps pushable PromQL aggregation operators to native `QueryFlow::AggregateFunc` values.
       # :nodoc:
       PUSHABLE_AGG_MAP = {
         "sum"   => ::QueryFlow::AggregateFunc::Sum,
@@ -477,6 +486,7 @@ module QueryFlow
         "count" => ::QueryFlow::AggregateFunc::Count,
       }
 
+      # Maps pushable PromQL scalar comparison operators to native `QueryFlow::BinaryOp` values.
       # :nodoc:
       SCALAR_CMP_MAP = {
         "==" => ::QueryFlow::BinaryOp::Eq,
@@ -487,6 +497,7 @@ module QueryFlow
         ">=" => ::QueryFlow::BinaryOp::Gte,
       }
 
+      # Maps pushable PromQL scalar arithmetic operators to native `QueryFlow::BinaryOp` values.
       # :nodoc:
       SCALAR_ARITH_MAP = {
         "+" => ::QueryFlow::BinaryOp::Add,
@@ -716,6 +727,7 @@ module QueryFlow
         )
       end
 
+      # Collects all unique selectors in `ast`, constructs their relational scan subplans, and wraps them in a `PromEvalPlan`.
       private def build_prom_eval_plan(
         ast : Expr,
         start_ns : Int64,
@@ -750,6 +762,7 @@ module QueryFlow
         )
       end
 
+      # Builds a pushed-down `TableScan -> Filter -> Projection` subplan and `SelectorBinding` for a single `VectorSelector`.
       private def build_selector_scan_plan(
         sel_key : String,
         selector : VectorSelector,
@@ -855,6 +868,7 @@ module QueryFlow
         {projected, binding}
       end
 
+      # Creates a `LiteralExpr` matching the metric table's timestamp column `Arrow::DataType`.
       private def make_timestamp_literal(dt : Arrow::DataType, value : Int64) : ::QueryFlow::LiteralExpr
         if dt.kind.timestamp?
           ::QueryFlow::LiteralExpr.new(
@@ -865,6 +879,7 @@ module QueryFlow
         end
       end
 
+      # Extracts the exact `__name__` metric name from `selector` or its equality matchers.
       private def extract_metric_name(selector : VectorSelector) : String
         return selector.metric_name unless selector.metric_name.empty?
         selector.matchers.each do |m|
